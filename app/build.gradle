@@ -1,0 +1,52 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+def releaseProperties = new Properties()
+def releaseFile = rootProject.file('.signing/signing.properties')
+if (releaseFile.isFile()) {
+    releaseFile.withInputStream { releaseProperties.load(it) }
+}
+
+android {
+    namespace 'local.cinejoytv.app'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'local.cinejoytv.app'
+        minSdk 31
+        targetSdk 36
+        versionCode 10
+        versionName '0.1.9'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes.debug.applicationIdSuffix = '.debug'
+
+    if (!releaseProperties.isEmpty()) {
+        signingConfigs {
+            release {
+                storeFile rootProject.file(releaseProperties.getProperty('storeFile'))
+                storePassword releaseProperties.getProperty('storePassword')
+                keyAlias releaseProperties.getProperty('keyAlias')
+                keyPassword releaseProperties.getProperty('keyPassword')
+            }
+        }
+        buildTypes.release.signingConfig = signingConfigs.release
+    }
+}
+
+kotlin {
+    jvmToolchain(17)
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.14.0'
+    implementation 'com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.9.4'
+    implementation 'androidx.media3:media3-datasource-okhttp:1.9.4'
+    testImplementation 'junit:junit:4.13.2'
+}
