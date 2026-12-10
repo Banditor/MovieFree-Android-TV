@@ -12,6 +12,7 @@ MovieFree is an open-source, remote-first app for browsing Cinejoy and watching 
 
 - Browse the catalog with a D-pad cursor. Open Cinejoy directly from the home grid, or resume one of your last ten titles. Favorites are stored on the device.
 - Seek ten seconds with Left and Right. Press **CH+ / CH−** to cycle through available Hebrew subtitle files.
+- MovieFree selects available Hebrew subtitles at the start of playback and remembers your file choice for each film or episode. It also supports legacy encodings in compatible Hebrew subtitle files.
 - Press **INFO / i** to show Cinejoy’s original controls. Use the arrows to move focus and **OK** to select. Hold **OK** when Cinejoy offers to skip the intro or move to the next episode.
 - Select **2160p** when available. Compatible Lightspeed streams use Android’s native player.
 - Use Settings to refresh the Cinejoy address from the public FMHY directory.
@@ -26,6 +27,7 @@ MovieFree היא אפליקציה בקוד פתוח לצפייה ב־Cinejoy ו�
 
 - אפשר לפתוח את Cinejoy מתוך גריד הבית, לחדש אחת מעשר הצפיות האחרונות ולשמור מועדפים מקומית בטלוויזיה.
 - חיצי ימין ושמאל מדלגים עשר שניות, וכפתורי **CH+ / CH−** עוברים בין קובצי הכתוביות הזמינים בעברית.
+- בתחילת הניגון האפליקציה בוחרת כתוביות זמינות בעברית, שומרת את בחירת הקובץ לכל סרט או פרק ותומכת בקידודי עברית ישנים בקבצים תואמים.
 - לחיצה על **i / INFO** פותחת את סרגל Cinejoy המקורי. החיצים מעבירים מיקוד ו־**OK** מפעיל את הפקד. כשמופיעה הצעה לדלג על פתיח או לעבור לפרק הבא, החזק **OK**.
 - אפשר לבחור **2160p** כשהאיכות זמינה. בזרמים תואמים של Lightspeed, האפליקציה משתמשת בנגן המקומי של Android.
 - בהגדרות אפשר לרענן את הכתובת של Cinejoy דרך הספרייה הציבורית FMHY.

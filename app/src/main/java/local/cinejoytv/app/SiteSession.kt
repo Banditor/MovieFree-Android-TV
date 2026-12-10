@@ -28,6 +28,7 @@ internal class SiteSession(
     private val onBrowse: () -> Unit,
     private val onNativeSeek: (String, Double) -> Unit,
     private val onNativeControl: (String, String, Double) -> Unit,
+    private val onCaptionSelected: (String, String) -> Unit,
     private val onLoading: (Boolean) -> Unit,
     private val onError: (String) -> Unit,
 ) : FrameLayout(context) {
@@ -40,6 +41,7 @@ internal class SiteSession(
     private var frameId = ""
     private var framePage = ""
     @Volatile private var watchDocument = ""
+    @Volatile var subtitleReader: ((String) -> WebResourceResponse?)? = null
     var mediaSource: String? = null
         private set
     private var reply: JavaScriptReplyProxy? = null
@@ -89,6 +91,10 @@ internal class SiteSession(
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val route = watchDocument
+                if (route.isNotEmpty() && !request.isForMainFrame && request.method == "GET" &&
+                    request.url.host == "subs2.wing.st") {
+                    subtitleReader?.invoke(request.url.toString())?.let { return it }
+                }
                 val source = nativeMaster(request.url.toString())
                 if (route.isNotEmpty() && source != null) handler.post {
                     if (!dead && watchDocument == route) mediaSource = source
@@ -165,7 +171,7 @@ internal class SiteSession(
             WebViewCompat.addWebMessageListener(web, "CinejoyTvHost", address.origins) { view, message, origin, main, handle ->
                 if (!dead && !mainError && main && view === web) receive(origin, message.data, handle)
             }
-            val script = listOf("site-navigation.js", "site-player.js").joinToString("\n") { asset ->
+            val script = listOf("site-navigation.js", "subtitle-text.js", "site-player.js").joinToString("\n") { asset ->
                 context.assets.open(asset).bufferedReader().use { it.readText() }
             }
             WebViewCompat.addDocumentStartJavaScript(web, "(() => {\n$script\n})();", address.origins)
@@ -262,6 +268,7 @@ internal class SiteSession(
             "stream" -> nativeMaster(data.optString("url"))?.let { mediaSource = it }
             "nativeSeek" -> onNativeSeek(data.optString("player"), data.optDouble("seconds"))
             "nativeControl" -> onNativeControl(data.optString("player"), data.optString("action"), data.optDouble("value"))
+            "captionSelected" -> onCaptionSelected(data.optString("player"), data.optString("key"))
             "browse" -> onBrowse()
             "result" -> requests.remove(data.optInt("request"))?.callback?.invoke(data)
             "editingStarted" -> editing = true

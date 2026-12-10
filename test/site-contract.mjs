@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
-const sourceFiles = ['site-navigation.js', 'site-player.js'];
+const sourceFiles = ['site-navigation.js', 'subtitle-text.js', 'site-player.js'];
 const scripts = await Promise.all(sourceFiles.map(file =>
   readFile(join(project, 'app', 'src', 'main', 'assets', file), 'utf8')));
 const chromePaths = [
@@ -318,10 +318,24 @@ try {
   await delay(1550);
   assert.equal(await evaluate('mock.opened'), 0);
   assert.equal(await evaluate('mock.track'), '');
-  assert.equal((await issue('caption', {mode: 'next'})).index, 0);
+  assert.equal((await issue('caption', {mode: 'auto'})).index, 0);
   assert.equal(await evaluate('mock.track'), 'Subtitle A.srt');
-  assert.equal((await issue('caption', {mode: 'previous'})).index, 1);
+  const picked = await issue('caption', {mode: 'previous'});
+  assert.equal(picked.index, 1);
+  assert.equal(await evaluate('tvEvents.findLast(event => event.type === "captionSelected").key'), picked.key);
   assert.equal(await evaluate('mock.track'), 'Subtitle C.srt');
+  await go('/watch/tv/9/1/2?resume');
+  await waitFor('tvEvents.some(event => event.type === "watch")');
+  assert.equal((await issue('caption', {mode: 'auto', preferred: picked.key})).key, picked.key);
+  assert.equal(await evaluate('mock.track'), 'Subtitle C.srt');
+  const vtt = 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nשלום עולם, זאת בדיקה בעברית.\n';
+  const latin = vtt.replace(/[א-ת]/g, char => String.fromCharCode(char.charCodeAt(0) - 0x04f0));
+  const loadVtt = text => `new Response(${text}, {headers: {'Content-Type': 'text/vtt'}}).text()`;
+  assert.equal(await evaluate(loadVtt(JSON.stringify(latin)), true), vtt);
+  assert.equal(await evaluate(loadVtt(`Uint8Array.from(${JSON.stringify(latin)}, c => c.charCodeAt(0))`), true), vtt);
+  assert.equal(await evaluate(loadVtt(JSON.stringify(vtt)), true), vtt);
+  const foreign = 'WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nLe café était déjà fermé.\n';
+  assert.equal(await evaluate(loadVtt(JSON.stringify(foreign)), true), foreign);
   assert.equal((await issue('caption', {mode: 'next'})).index, 0);
   assert.equal((await issue('caption', {mode: 'previous'})).index, 1);
   assert.equal((await issue('caption', {mode: 'previous'})).count, 2);
@@ -329,20 +343,27 @@ try {
   assert.equal(await evaluate('document.querySelector("#menus").children.length'), 0);
   assert.equal(await evaluate('document.querySelectorAll("[data-cinejoy-tv-quiet]").length'), 0);
   assert.equal((await watch()).captionsOn, true);
+  const brokenCue = 'כתובית מהאתר'.replace(/[א-ת]/g, char => String.fromCharCode(char.charCodeAt(0) - 0x04f0));
   await evaluate(`(() => {
     const track = document.querySelector('video').addTextTrack('subtitles', mock.track, 'he');
     track.mode = 'hidden';
-    track.addCue(new VTTCue(44, 48, 'כתובית מהאתר'));
+    for (const start of [8, 16, 24, 32, 44]) track.addCue(new VTTCue(start, start + 4, ${JSON.stringify(brokenCue)}));
+    const siteCaption = document.createElement('div');
+    siteCaption.className = 'lp-subtitle';
+    siteCaption.textContent = ${JSON.stringify(brokenCue)};
+    document.querySelector('.player-root').append(siteCaption);
   })()`);
+  await waitFor('document.querySelector(".lp-subtitle").textContent === "כתובית מהאתר"');
   assert.equal((await issue('nativeStart', {seconds: 46, paused: true})).ok, true);
   await waitFor('tvEvents.findLast(item => item.type === "watch")?.nativeCaption === "כתובית מהאתר"');
   assert.equal((await issue('nativeStop', {seconds: 34, paused: false})).ok, true);
   await evaluate(`(() => {
+    document.querySelector('.lp-subtitle').remove();
     document.getElementById('cc').click();
     [...document.querySelectorAll('#menus button')].find(button => button.textContent === 'Off').click();
   })()`);
   await waitFor('tvEvents.findLast(item => item.type === "watch")?.captionsOn === false');
-  console.log('PASS: manual Hebrew subtitles, forward/back and no automatic menu activity');
+  console.log('PASS: first Hebrew subtitle, saved file restore, hidden menus, and legacy Hebrew encodings');
 
   const qualities = await issue('qualities');
   assert.deepEqual(qualities.levels, ['Auto', '1080p', '720p']);

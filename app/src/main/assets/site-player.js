@@ -28,6 +28,10 @@ let published = '';
 let captionPick = null;
 let siteCaptionStatus = null;
 let siteCaptionTrackLabel = '';
+let hebrewLoadUntil = 0;
+let originalHebrew = false;
+const repairedTracks = new WeakMap();
+let renderedHebrew = null;
 let nativeClock = null;
 let qualityChoice = '';
 let qualityRestore = null;
@@ -47,6 +51,8 @@ let originalOpener = null;
 let selectingOriginalSource = false;
 const originalMenuSelector = '[role="dialog"],[role="menu"],[role="listbox"],.settings-popover';
 const seekSelector = 'input[aria-label="Seek Video" i],[role="slider"][aria-label="Seek Video" i]';
+const subtitleFile = /\.(?:srt|vtt|ass|ssa|sub)(?:\s|$)/i;
+subtitleDecoder(() => mediaPath.test(location.pathname) ? Date.now() < hebrewLoadUntil : null);
 
 if (typeof PerformanceObserver === 'function' && PerformanceObserver.supportedEntryTypes.includes('resource')) {
   const streams = new PerformanceObserver(list => {
@@ -140,6 +146,45 @@ function matchesCaptionTrack(trackLabel) {
     /^[+−-]?\d+(?:\s+[+−-]?\d+)*$/.test(siteCaptionTrackLabel.slice(name.length + 1));
 }
 
+function repairLoadedHebrew() {
+  if (siteCaptionStatus === false) return;
+  const track = Array.from(mediaNode.textTracks || []).find(item => item.mode !== 'disabled' && item.cues?.length &&
+    (hebrewName.test(item.language) || hebrewName.test(item.label)) &&
+    (siteCaptionTrackLabel ? matchesCaptionTrack(item.label) : item.mode === 'showing'));
+  if (!track) {
+    renderedHebrew = null;
+    return;
+  }
+  const cues = track.cues;
+  const previous = repairedTracks.get(track);
+  if (previous?.first === cues[0] && previous.length === cues.length) {
+    renderedHebrew = previous;
+    return;
+  }
+  const sample = Array.from(cues).slice(0, 100).map(cue => cue.text).join('\n');
+  const latin = previous?.first === cues[0] && previous.latin || isHebrewMisreadAsLatin(sample);
+  for (const cue of cues) {
+    const repaired = repairHebrewSubtitle(cue.text, latin);
+    if (repaired !== cue.text) cue.text = repaired;
+  }
+  renderedHebrew = {first: cues[0], length: cues.length, latin};
+  repairedTracks.set(track, renderedHebrew);
+  root.querySelectorAll('.lp-subtitle').forEach(repairRenderedSubtitle);
+}
+
+function repairRenderedSubtitle(node) {
+  if (!renderedHebrew || siteCaptionStatus === false) return;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  if (!element) return;
+  const caption = element.closest('.lp-subtitle');
+  if (!caption) return;
+  const walker = document.createTreeWalker(caption, NodeFilter.SHOW_TEXT);
+  for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+    const repaired = repairHebrewSubtitle(text.data, renderedHebrew.latin);
+    if (repaired !== text.data) text.data = repaired;
+  }
+}
+
 function clearFullscreenArm() {
   fullscreenArm?.button.remove();
   fullscreenArm = null;
@@ -219,10 +264,24 @@ function bind(node) {
   captionPick = null;
   siteCaptionStatus = null;
   siteCaptionTrackLabel = '';
+  hebrewLoadUntil = 0;
+  renderedHebrew = null;
   if (!node) return;
   root?.setAttribute?.('data-cinejoy-tv-frame', '');
   monitor = new AbortController();
   const options = {signal: monitor.signal};
+  const rendered = new MutationObserver(records => {
+    if (!renderedHebrew) return;
+    for (const record of records) {
+      repairRenderedSubtitle(record.target);
+      for (const added of record.addedNodes) {
+        if (added instanceof Element) added.querySelectorAll('.lp-subtitle').forEach(repairRenderedSubtitle);
+        repairRenderedSubtitle(added);
+      }
+    }
+  });
+  rendered.observe(root, {childList: true, subtree: true, characterData: true});
+  monitor.signal.addEventListener('abort', () => rendered.disconnect(), {once: true});
   node.textTracks?.addEventListener('change', () => sync(), options);
   node.addEventListener('volumechange', () => {
     if (nativeClock) nativeControl('volume', node.muted ? 0 : node.volume);
@@ -404,7 +463,9 @@ playerStyle.textContent = '[data-cinejoy-tv-quiet]{opacity:0!important;pointer-e
   'html[data-cinejoy-tv-native-ui],html[data-cinejoy-tv-native-ui] body{background:transparent!important}' +
   'html[data-cinejoy-tv-native-ui] body{visibility:hidden}' +
   `html[data-cinejoy-tv-native-ui] [data-cinejoy-tv-original] :is(${originalMenuSelector}){visibility:visible}` +
-  'html[data-cinejoy-tv-native-ui] [data-cinejoy-tv-transport] :is([aria-label="Fullscreen" i],[aria-label="Picture in Picture" i]){visibility:hidden}';
+  'html[data-cinejoy-tv-native-ui] [data-cinejoy-tv-transport] :is([aria-label="Fullscreen" i],[aria-label="Picture in Picture" i]){visibility:hidden}' +
+  'video::cue,.lp-subtitle{font-family:system-ui,"Noto Sans Hebrew",Arial,sans-serif}' +
+  '[data-cinejoy-tv-caption-task]:not([data-cinejoy-tv-original]) div:has(button[aria-label="Subtitles" i]):has(button[aria-label="Settings" i]):has(:is(input,[role="slider"])[aria-label="Seek Video" i]):not(:has(video)){opacity:0!important}';
 const attachPlayerStyle = () => (document.head || document.documentElement)?.append(playerStyle);
 if (document.documentElement) attachPlayerStyle();
 else document.addEventListener('DOMContentLoaded', attachPlayerStyle, {once: true});
@@ -435,6 +496,7 @@ function setOriginalControls(show, native = false) {
     if (originalMenu() && originalOpener?.isConnected) originalOpener.click();
     originalOpener = null;
     selectingOriginalSource = false;
+    originalHebrew = false;
     root?.removeAttribute('data-cinejoy-tv-original');
     document.documentElement.removeAttribute('data-cinejoy-tv-native-ui');
     if (root?.contains(document.activeElement)) document.activeElement.blur();
@@ -458,6 +520,7 @@ document.addEventListener('click', event => {
   if (toolbar?.contains(button) && /^(?:settings|subtitles|servers|כתוביות|הגדרות|שרתים)$/i.test(controlLabel(button))) {
     originalOpener = button;
     selectingOriginalSource = /^(?:servers|שרתים)$/i.test(controlLabel(button));
+    originalHebrew = false;
   }
   if (!originalMenu()?.contains(button)) return;
   const level = qualityLabel(button);
@@ -472,12 +535,28 @@ document.addEventListener('click', event => {
       position: mediaNode.currentTime, paused: mediaNode.paused, until: Date.now() + 7000,
     };
   }
-  if (/\.(?:srt|vtt|ass|ssa|sub)(?:\s|$)/i.test(name)) {
+  if (hebrewName.test(name)) {
+    originalHebrew = true;
+    hebrewLoadUntil = Date.now() + 10_000;
+  } else if (subtitleFile.test(name)) {
+    const fileName = captionFileName(button);
+    if (originalHebrew) {
+      hebrewLoadUntil = Date.now() + 10_000;
+      const files = buttons(originalMenu()).filter(node => subtitleFile.test(captionFileName(node)) && visible(node));
+      const picked = captionOptions(files, 'site', captionFileName).find(item => item.node === button);
+      if (picked) {
+        captionSuccess(picked, files.length);
+        rememberCaption(picked.key);
+      }
+    } else hebrewLoadUntil = 0;
     siteCaptionStatus = true;
-    siteCaptionTrackLabel = name;
+    siteCaptionTrackLabel = fileName;
   } else if (offName.test(name)) {
     siteCaptionStatus = false;
     siteCaptionTrackLabel = '';
+    captionPick = null;
+  } else if (/^(?:go )?back\b|^חזרה$/i.test(controlLabel(button))) {
+    originalHebrew = false;
   }
 }, true);
 
@@ -546,20 +625,28 @@ async function useMenu(opener, work) {
 }
 
 function captionKey(prefix, name, index) {
-  return (prefix + ':' + normalized(name).toLowerCase().slice(0, 145) + ':' + index).slice(0, 180);
+  return (prefix + ':' + normalized(name).normalize('NFC').toLowerCase().slice(0, 170) + ':' + index).slice(0, 190);
+}
+
+function captionFileName(node) {
+  const title = node.querySelector('.menu-link-title');
+  return normalized(title ? label(title) : spoken(node))
+    .replace(/(\.(?:srt|vtt|ass|ssa|sub))(?:\s+[+−-]?\d+)+$/i, '$1');
 }
 
 function captionOptions(nodes, prefix, describe) {
   const count = new Map();
   return nodes.map((node, index) => {
     const name = describe(node);
-    const duplicate = count.get(name) || 0;
-    count.set(name, duplicate + 1);
+    const normalizedName = name.normalize('NFC').toLowerCase();
+    const duplicate = count.get(normalizedName) || 0;
+    count.set(normalizedName, duplicate + 1);
     return {node, index, key: captionKey(prefix, name, duplicate), name};
   });
 }
 
-function chooseCaption(list, active, mode) {
+function chooseCaption(list, active, mode, preferred) {
+  if (mode === 'auto') return list.find(item => item.key === preferred) || list[0];
   const step = mode === 'previous' ? -1 : 1;
   const index = active?.index ?? (step === 1 ? -1 : 0);
   return list[(index + step + list.length) % list.length];
@@ -568,6 +655,10 @@ function chooseCaption(list, active, mode) {
 function captionSuccess(option, count) {
   captionPick = {key: option.key, name: option.name, index: option.index, count};
   return {ok: true, ...captionPick};
+}
+
+function rememberCaption(key) {
+  emit('captionSelected', {player: String(serial), key});
 }
 
 function captionsEnabled() {
@@ -589,7 +680,7 @@ function fixed2160p() {
   } catch (_) { return false; }
 }
 
-function standardCaptions(mode) {
+function standardCaptions(mode, preferred) {
   const tracks = Array.from(mediaNode?.textTracks || []).filter(track => /^(?:subtitles|captions)$/i.test(track.kind));
   const available = tracks.filter(track => {
     if (!hebrewName.test(track.language) && !hebrewName.test(track.label)) return false;
@@ -600,12 +691,12 @@ function standardCaptions(mode) {
   const list = captionOptions(available, 'track', item => item.label || item.language);
   const active = list.find(item => item.node.mode === 'showing') || list.find(item => item.key === captionPick?.key);
   if (!list.length) return failure('noHebrew');
-  const target = chooseCaption(list, active, mode);
+  const target = chooseCaption(list, active, mode, preferred);
   tracks.forEach(track => { track.mode = track === target.node ? 'showing' : 'disabled'; });
   return captionSuccess(target, list.length);
 }
 
-async function siteCaptions(opener, mode) {
+async function siteCaptions(opener, mode, preferred) {
   return useMenu(opener, async (choices, scope, identity) => {
     let options = await choices(node => hebrewName.test(label(node)));
     if (!current(identity)) return failure('stale');
@@ -613,6 +704,7 @@ async function siteCaptions(opener, mode) {
     const group = options.find(node => hebrewGroup.test(label(node)) && (/\d|external/i.test(label(node)) || !checked(node)));
     if (group && options.length === 1) {
       const languages = new Set(scope.querySelectorAll(selectionNodes));
+      hebrewLoadUntil = Date.now() + 10_000;
       group.click();
       let files = await choices(node => {
         if (languages.has(node)) return false;
@@ -620,7 +712,7 @@ async function siteCaptions(opener, mode) {
         const name = label(node);
         if (!name || offName.test(name)) return false;
         if (node.matches('button.selectable-link,[role="option"],[role="menuitemradio"]') ||
-            node.matches('button') && /\.(?:srt|vtt|ass|ssa|sub)(?:\s|$)/i.test(name)) return true;
+            node.matches('button') && subtitleFile.test(name)) return true;
         return !node.querySelector(selectionNodes) &&
           !/^(?:back|go back|close.*|on|customize|upload.*|sync.*|settings|subtitles|captions|hebrew|עברית|חזרה|סגור)$/i.test(spoken(node));
       });
@@ -629,28 +721,32 @@ async function siteCaptions(opener, mode) {
     }
     if (!current(identity)) return failure('stale');
     if (!options.length) return failure(group ? 'unavailable' : 'noHebrew');
-    const list = captionOptions(options, 'site', node => normalized(node.getAttribute('data-value')) || spoken(node));
-    const active = list.find(item => checked(item.node)) || list.find(item => item.key === captionPick?.key);
-    const target = chooseCaption(list, active, mode);
-    const trackLabel = label(target.node);
+    const list = captionOptions(options, 'site', captionFileName);
+    const active = list.find(item => item.key === captionPick?.key) || list.find(item => checked(item.node));
+    const target = chooseCaption(list, active, mode, preferred);
     if (!checked(target.node)) {
+      hebrewLoadUntil = Date.now() + 10_000;
       target.node.click();
       await sleep(100);
     }
     if (!current(identity)) return failure('stale');
     siteCaptionStatus = true;
-    siteCaptionTrackLabel = trackLabel;
+    siteCaptionTrackLabel = target.name;
     return captionSuccess(target, list.length);
   });
 }
 
-async function applyCaptions(mode) {
+async function applyCaptions(mode, preferred) {
+  if (mode === 'auto' && preferred?.startsWith('track:')) {
+    const result = standardCaptions(mode, preferred);
+    if (result.key === preferred) return result;
+  }
   const opener = await availableOpener(captionName);
   if (opener) {
-    const result = await siteCaptions(opener, mode);
+    const result = await siteCaptions(opener, mode, preferred);
     if (result.ok || result.reason === 'stale') return result;
   }
-  return standardCaptions(mode);
+  return standardCaptions(mode, preferred);
 }
 
 function qualityLabel(node) {
@@ -803,6 +899,7 @@ function sync(event = '', force = false) {
   const episode = episodePath.test(location.pathname);
   if (episode && !nextHref) nextHref = linkedNext(root) || linkedNext(document);
   refreshMedia();
+  repairLoadedHebrew();
   const ranges = [];
   for (let index = 0; index < Math.min(mediaNode.seekable.length, 32); index++) {
     ranges.push([mediaNode.seekable.start(index), mediaNode.seekable.end(index)]);
@@ -931,8 +1028,20 @@ host.onmessage = async event => {
         case 'prompt': if (!activatePrompt(data.action)) result = failure('unavailable'); break;
         case 'caption': {
           const identity = sourceTag();
-          if (!['next', 'previous'].includes(data.mode)) result = failure('unavailable');
-          else result = await perform(() => current(identity) ? applyCaptions(data.mode) : failure('stale'));
+          if (!['next', 'previous', 'auto'].includes(data.mode)) result = failure('unavailable');
+          else result = await perform(async () => {
+            if (!current(identity)) return failure('stale');
+            if (data.mode === 'auto' && originalControls) return failure('unavailable');
+            const scope = root;
+            scope.setAttribute('data-cinejoy-tv-caption-task', '');
+            try {
+              const picked = await applyCaptions(data.mode, data.preferred);
+              if (current(identity) && picked.ok && (data.mode !== 'auto' || !data.preferred)) rememberCaption(picked.key);
+              return picked;
+            } finally {
+              scope.removeAttribute('data-cinejoy-tv-caption-task');
+            }
+          });
           break;
         }
         case 'qualities': case 'quality': {

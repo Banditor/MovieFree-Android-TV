@@ -52,6 +52,12 @@ class MainActivity : Activity() {
     private var currentRoute = ""
     private var resumedFrom: Recent? = null
     private var resumePending = false
+    private var captionAttempts = 0
+    private val retryCaptions = Runnable {
+        val browser = site ?: return@Runnable
+        val model = watch ?: return@Runnable
+        applyPreferredCaption(browser, model)
+    }
     private var activePlayback = false
     private var lastSaved = 0L
     private var speed: Double? = null
@@ -157,6 +163,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         isForeground = false
+        timer.removeCallbacks(retryCaptions)
         nativePlayback?.play(false)
         timer.removeCallbacks(nativeTick)
         clearOkPress()
@@ -295,6 +302,7 @@ class MainActivity : Activity() {
         settingsOpen = false
         val browser = SiteSession(
             this, address, timer, ::routeChanged, ::watchChanged, ::browse, ::nativeSeek, ::nativeControl,
+            ::rememberCaption,
             onLoading = { loading -> busy?.visibility = if (loading) View.VISIBLE else View.GONE },
             onError = ::showLoadError,
         )
@@ -310,6 +318,7 @@ class MainActivity : Activity() {
         }
         val configured = runCatching {
             val connector = transport ?: CinejoyTransport().also { transport = it }
+            browser.subtitleReader = connector::readHebrewSubtitle
             connector.install(mainExecutor) { if (site === browser && !browser.dead) browser.open(url) }
         }.getOrDefault(false)
         if (!configured) showLoadError("רכיב הדפדפן אינו מצליח להפעיל את החיבור ל־Cinejoy. אפשר לנסות לעדכן אותו.")
@@ -368,6 +377,7 @@ class MainActivity : Activity() {
     }
 
     private fun resetPlayer() {
+        resetCaptionAttempts()
         closeOriginalControls()
         stopNative(false)
         nativeAttempt = null
@@ -395,6 +405,7 @@ class MainActivity : Activity() {
         val model = native?.snapshot(webModel) ?: webModel
         val before = watch
         if (before != null && (before.player != model.player || before.media != model.media)) {
+            resetCaptionAttempts()
             closeOriginalControls()
             cancelSeek()
             renewControls()
@@ -404,6 +415,7 @@ class MainActivity : Activity() {
         if (model.hasPlayback) site?.pointer?.show(false)
         if (before == null) startMeter()
         val browser = site ?: return
+        if (captionAttempts == 0) applyPreferredCaption(browser, model)
         if (native != null) {
             native.updateOverlays(data.optString("nativeCaption").take(1200), model.prompt)
         } else if (model.hasPlayback && model.dimension.first > 0) {
@@ -676,10 +688,36 @@ class MainActivity : Activity() {
 
     private fun subtitle(mode: String) {
         val media = watch?.media ?: return
+        captionAttempts = 2
+        timer.removeCallbacks(retryCaptions)
         command("caption", mapOf("mode" to mode)) { result ->
             if (watch?.media == media && result.optBoolean("ok") && result.optInt("count") > 0) {
                 message("עברית " + (result.optInt("index") + 1) + " מתוך " + result.optInt("count"))
             }
+        }
+    }
+
+    private fun resetCaptionAttempts() {
+        timer.removeCallbacks(retryCaptions)
+        captionAttempts = 0
+    }
+
+    private fun applyPreferredCaption(browser: SiteSession, model: WatchState) {
+        if (!isForeground || !model.hasPlayback || model.ended || originalControls || captionAttempts >= 2) return
+        val attempt = ++captionAttempts
+        val preferred = preferences.getString("caption:${model.media.key}", "").orEmpty()
+        val sent = browser.send("caption", model.player, mapOf("mode" to "auto", "preferred" to preferred), 7500) { result ->
+            if (site !== browser || watch?.page != model.page || watch?.player != model.player ||
+                captionAttempts != attempt || result.optBoolean("ok") || result.optString("reason") == "stale") return@send
+            if (attempt < 2) timer.postDelayed(retryCaptions, 2200)
+        }
+        if (!sent && attempt < 2) timer.postDelayed(retryCaptions, 2200)
+    }
+
+    private fun rememberCaption(player: String, key: String) {
+        val model = watch?.takeIf { it.player == player } ?: return
+        if (key.length in 6..190 && (key.startsWith("site:") || key.startsWith("track:"))) {
+            preferences.edit().putString("caption:${model.media.key}", key).apply()
         }
     }
 

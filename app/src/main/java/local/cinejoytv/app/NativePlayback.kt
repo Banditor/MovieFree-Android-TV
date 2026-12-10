@@ -22,6 +22,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import okhttp3.OkHttpClient
+import java.util.Locale
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -47,6 +48,7 @@ internal class NativePlayback(
     private val surface = SurfaceView(context)
     private val caption = context.label("", 23f, Color.WHITE, true).apply {
         gravity = Gravity.CENTER
+        textLocale = Locale.forLanguageTag("he")
         setShadowLayer(context.dp(4).toFloat(), 0f, 2f, Color.BLACK)
         background = context.panel(0xB8000000.toInt(), 7)
         setPadding(context.dp(14), context.dp(6), context.dp(14), context.dp(6))

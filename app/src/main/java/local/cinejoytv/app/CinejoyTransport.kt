@@ -1,6 +1,7 @@
 package local.cinejoytv.app
 
 import android.os.SystemClock
+import android.webkit.WebResourceResponse
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -11,6 +12,7 @@ import okhttp3.Request
 import okhttp3.ResponseBody
 import okhttp3.dnsoverhttps.DnsOverHttps
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -114,6 +116,22 @@ internal class CinejoyTransport : AutoCloseable {
             throw IOException("הכתובת של Cinejoy לא עברה אימות")
         }
         return candidate
+    }
+
+    fun readHebrewSubtitle(url: String): WebResourceResponse? {
+        val origin = hebrewSubtitleOrigin(url) ?: return null
+        return runCatching {
+            val request = Request.Builder().url(origin.toString()).get().build()
+            directoryClient.newCall(request).execute().use { response ->
+                if (response.code != 200) return@use null
+                val source = response.body?.source() ?: return@use null
+                if (source.request(2_000_001L)) return@use null
+                val decoded = decodeHebrewSubRip(source.readByteArray()) ?: return@use null
+                WebResourceResponse("text/plain", "UTF-8", 200, "OK",
+                    mapOf("Access-Control-Allow-Origin" to "*"),
+                    ByteArrayInputStream(decoded.toByteArray(Charsets.UTF_8)))
+            }
+        }.getOrNull()
     }
 
     private fun getText(
