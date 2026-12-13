@@ -2,6 +2,9 @@ package local.cinejoytv.app
 
 import android.app.Activity
 import android.content.SharedPreferences
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -9,19 +12,24 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 
 @androidx.media3.common.util.UnstableApi
 class MainActivity : Activity() {
@@ -37,7 +45,11 @@ class MainActivity : Activity() {
     private lateinit var preferences: SharedPreferences
     private lateinit var address: CinejoyAddress
     private val directoryWorker = Executors.newSingleThreadExecutor()
-    private var refreshingAddress = false
+    private var alternative = false
+    private var lookup: Future<*>? = null
+    private var lookupGeneration = 0
+    private val allowAlternatives get() = preferences.getBoolean("compatible-sources", true)
+    private val siteName get() = address.catalog?.label ?: if (alternative) address.host else "Cinejoy"
     private var settingsOpen = false
     private var showingFavorites = false
     private var settingsResult = ""
@@ -69,6 +81,11 @@ class MainActivity : Activity() {
     private var qualityRequest = false
     private var nextPending = false
     private var isForeground = false
+    private var pageFullscreen = false
+    private var customViewFullscreen = false
+    private val mobileFullscreen get() = pageFullscreen || customViewFullscreen
+    private var gestureBounds: ClosedFloatingPointRange<Float>? = null
+    private val mobileGestures by lazy { MobilePlaybackGestures(this, stage, timer) }
     private var okPress: OkPress? = null
     private val holdOk = Runnable { activateHeldPrompt() }
     private val hideControls = Runnable { dismissChrome() }
@@ -108,8 +125,7 @@ class MainActivity : Activity() {
         super.onCreate(state)
         preferences = getSharedPreferences("cinejoy-tv", MODE_PRIVATE)
         recents = RecentItems(preferences)
-        address = preferences.getString("site-home", SITE_URL)?.let(CinejoyAddress::parse)
-            ?: checkNotNull(CinejoyAddress.parse(SITE_URL))
+        address = savedPrimary()
         stage = FrameLayout(this).apply { setBackgroundColor(TvColor.background) }
         var keyboardVisible = false
         stage.setOnApplyWindowInsetsListener { _, insets ->
@@ -120,9 +136,18 @@ class MainActivity : Activity() {
                 browser.send("back")
             }
             keyboardVisible = showing
-            insets
+            if (BuildConfig.TOUCH_UI) {
+                if (mobileFullscreen) stage.setPadding(0, 0, 0, 0)
+                else {
+                    val safe = insets.getInsets(WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                    stage.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+                }
+                WindowInsets.CONSUMED
+            } else insets
         }
         setContentView(stage)
+        if (BuildConfig.TOUCH_UI) volumeControlStream = AudioManager.STREAM_MUSIC
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
                 back()
@@ -136,7 +161,59 @@ class MainActivity : Activity() {
         window.setDecorFitsSystemWindows(false)
         window.insetsController?.apply {
             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            hide(WindowInsets.Type.systemBars())
+            if (!BuildConfig.TOUCH_UI || mobileFullscreen) hide(WindowInsets.Type.systemBars())
+            else show(WindowInsets.Type.systemBars())
+        }
+    }
+
+    private fun fullscreenChanged(fullscreen: Boolean) {
+        if (!BuildConfig.TOUCH_UI) return
+        val previous = mobileFullscreen
+        customViewFullscreen = fullscreen
+        if (mobileFullscreen != previous) updateMobileFullscreen()
+    }
+
+    private fun updatePageFullscreen(fullscreen: Boolean) {
+        val previous = mobileFullscreen
+        pageFullscreen = fullscreen
+        if (mobileFullscreen != previous) updateMobileFullscreen()
+    }
+
+    private fun updateMobileFullscreen() {
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = if (mobileFullscreen) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+        }
+        if (mobileFullscreen) stage.setPadding(0, 0, 0, 0)
+        else restoreOrientation()
+        immersive()
+        stage.requestApplyInsets()
+    }
+
+    private fun rotatePlayback(page: String, player: String) {
+        val model = watch ?: return
+        if (!BuildConfig.TOUCH_UI || !isForeground || !pageFullscreen || errorView != null ||
+            !model.hasPlayback || model.page != page || model.player != player) return
+        requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
+    private fun restoreOrientation() {
+        if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!BuildConfig.TOUCH_UI) return
+        if (settingsOpen) settings()
+        else if (site == null) {
+            val scroll = (stage.getChildAt(0) as? HomeScreen)?.scrollY ?: 0
+            home()
+            stage.getChildAt(0)?.let { screen -> screen.post { screen.scrollTo(0, scroll) } }
+        } else errorView?.let { error ->
+            error.layoutParams = error.layoutParams.apply { width = panelWidth(425) }
         }
     }
 
@@ -156,13 +233,14 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         isForeground = true
-        site?.web?.onResume()
+        site?.takeUnless { it.dead }?.web?.onResume()
         startMeter()
         if (nativePlayback != null) timer.post(nativeTick)
     }
 
     override fun onPause() {
         isForeground = false
+        if (BuildConfig.TOUCH_UI) mobileGestures.reset()
         timer.removeCallbacks(retryCaptions)
         nativePlayback?.play(false)
         timer.removeCallbacks(nativeTick)
@@ -180,6 +258,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cancelLookup()
         stopNative(false)
         site?.dispose()
         directoryWorker.shutdownNow()
@@ -189,6 +268,7 @@ class MainActivity : Activity() {
     }
 
     private fun home(restore: Media? = null, focusSettings: Boolean = false, focusCollection: Boolean = false) {
+        cancelLookup()
         saveProgress()
         site?.dispose()
         site = null
@@ -204,14 +284,14 @@ class MainActivity : Activity() {
         val favorites = recents.favorites()
         val entries = if (showingFavorites) favorites else recents.visible()
         val screen = HomeScreen(
-            this, address, entries, favorites.map { it.media }.toSet(), showingFavorites,
+            this, address, siteName, entries, favorites.map { it.media }.toSet(), showingFavorites,
             restore, focusSettings, focusCollection,
             openSite = { open(address.home) },
             changeCollection = {
                 showingFavorites = !showingFavorites
                 home(focusCollection = true)
             },
-            resume = { open(address.watchUrl(it.page), it.takeUnless(Recent::finished)) },
+            resume = ::openRecent,
             toggleFavorite = {
                 recents.toggleFavorite(it)
                 val remaining = if (showingFavorites) recents.favorites() else entries
@@ -229,8 +309,34 @@ class MainActivity : Activity() {
         stage.addView(screen, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     }
 
+    private fun openRecent(entry: Recent) {
+        // Catflix uses season and episode IDs, not ordinal numbers. Never guess an episode.
+        if (entry.media.catIds != null && address.catalog != Catalog.CAT) {
+            if (!allowAlternatives || lookup != null) {
+                Toast.makeText(this, "הפרק שמור ב־Catflix. יש להפעיל מקורות חלופיים בהגדרות.", Toast.LENGTH_LONG).show()
+                return
+            }
+            Toast.makeText(this, "בודק את Catflix…", Toast.LENGTH_SHORT).show()
+            findSource(emptySet(), Catalog.CAT) { choice ->
+                if (choice == null) Toast.makeText(this, "Catflix אינו זמין כרגע.", Toast.LENGTH_LONG).show()
+                else {
+                    applySource(choice)
+                    openRecent(entry)
+                }
+            }
+            return
+        }
+        if (entry.media.season != null && address.catalog == Catalog.CAT) {
+            address = savedPrimary()
+            alternative = false
+            Toast.makeText(this, "פותח את הפרק במקור שתומך במספור שלו.", Toast.LENGTH_SHORT).show()
+        }
+        open(address.watchUrl(entry.page), entry.takeUnless(Recent::finished))
+    }
+
     private fun settings() {
         if (site != null) home()
+        if (!settingsOpen) cancelLookup()
         settingsOpen = true
         stage.removeAllViews()
         val dialog = LinearLayout(this).apply {
@@ -241,7 +347,7 @@ class MainActivity : Activity() {
             setPadding(pad, pad, pad, pad)
         }
         dialog.addView(label("הגדרות", 25f, bold = true))
-        dialog.addView(label("כתובת Cinejoy", 15f, TvColor.secondary))
+        dialog.addView(label(if (alternative) "מקור חלופי זמני" else "כתובת Cinejoy", 15f, TvColor.secondary))
         val current = label(address.home, 16f, TvColor.accent).apply {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
@@ -251,47 +357,95 @@ class MainActivity : Activity() {
             visibility = if (settingsResult.isBlank()) View.GONE else View.VISIBLE
         }
         val refresh = action("רענן כתובת מ־GitHub", primary = true) {
-            if (!refreshingAddress) {
-                refreshingAddress = true
-                settingsResult = "בודק את רשימת FMHY ואת כתובת Cinejoy…"
+            if (lookup == null) {
+                settingsResult = "בודק את Cinejoy ברשימת FMHY ואת תאימות הנגן…"
                 status.text = settingsResult
                 status.visibility = View.VISIBLE
-                refreshAddress()
+                findSource(emptySet()) { result ->
+                    settingsResult = result?.let { applySource(it) } ?: "לא נמצא מקור תואם. הכתובת הקיימת נשמרה."
+                    settings()
+                }
             }
         }
         dialog.addView(refresh, MATCH_PARENT, WRAP_CONTENT)
+        if (allowAlternatives) for (catalog in Catalog.entries) {
+            if (catalog == address.catalog) continue
+            dialog.addView(action("בדיקה ופתיחה של " + catalog.label) {
+                if (lookup == null) {
+                    settingsResult = "בודק את " + catalog.label + " ואת תאימות האתר…"
+                    status.text = settingsResult
+                    status.visibility = View.VISIBLE
+                    findSource(emptySet(), catalog) { result ->
+                        if (result != null) {
+                            settingsResult = applySource(result)
+                            open(address.home)
+                        } else {
+                            settingsResult = catalog.label + " לא עבר את בדיקת הזמינות והתאימות."
+                            settings()
+                        }
+                    }
+                }
+            }, MATCH_PARENT, WRAP_CONTENT)
+        }
+        dialog.addView(action("מעבר אוטומטי למקור תואם · " + if (allowAlternatives) "פעיל" else "כבוי") {
+            cancelLookup()
+            val enable = !allowAlternatives
+            preferences.edit().putBoolean("compatible-sources", enable).apply()
+            if (!enable && alternative) {
+                address = savedPrimary()
+                alternative = false
+            }
+            settingsResult = if (enable) "אם Cinejoy לא זמין, ייבדקו מקורות מומלצים ב־FMHY."
+                else "האפליקציה תשתמש רק ב־Cinejoy."
+            settings()
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         dialog.addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
         dialog.addView(action("חזרה") { home(focusSettings = true) },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
-        stage.place(dialog, dp(475), WRAP_CONTENT, Gravity.CENTER)
-        refresh.post { refresh.requestFocus() }
+        stage.place(ScrollView(this).apply { addView(dialog) }, panelWidth(475), WRAP_CONTENT, Gravity.CENTER)
+        if (!BuildConfig.TOUCH_UI) refresh.post { refresh.requestFocus() }
     }
 
-    private fun refreshAddress() {
-        val previous = address
+    private fun panelWidth(preferred: Int): Int = dp(if (BuildConfig.TOUCH_UI)
+        minOf(preferred, (resources.configuration.screenWidthDp - 32).coerceAtLeast(1)) else preferred)
+
+    private fun savedPrimary() = preferences.getString("site-home", SITE_URL)?.let(CinejoyAddress::parse)
+        ?: checkNotNull(CinejoyAddress.parse(SITE_URL))
+
+    private fun cancelLookup() {
+        lookupGeneration++
+        if (lookup != null) {
+            lookup?.cancel(true)
+            lookup = null
+            settingsResult = ""
+        }
+    }
+
+    private fun findSource(excluded: Set<String>, requested: Catalog? = null, done: (SourceChoice?) -> Unit) {
+        cancelLookup()
+        val generation = lookupGeneration
+        val alternatives = allowAlternatives
         val connection = runCatching { transport ?: CinejoyTransport().also { transport = it } }.getOrNull()
-        directoryWorker.execute {
-            val result = runCatching { checkNotNull(connection).refreshSite(previous) }
+        lookup = directoryWorker.submit {
+            val result = runCatching { connection?.refreshSite(excluded, alternatives, requested) }.getOrNull()
             timer.post {
-                if (isDestroyed) return@post
-                refreshingAddress = false
-                settingsResult = result.fold(
-                    onSuccess = { found ->
-                        if (previous.sameSite(found)) "הכתובת הנוכחית תואמת ל־FMHY וזמינה."
-                        else {
-                            address = found
-                            preferences.edit().putString("site-home", found.home).apply()
-                            "הכתובת עודכנה ואומתה."
-                        }
-                    },
-                    onFailure = { "לא ניתן היה לאמת כתובת דרך FMHY. הכתובת הקיימת נשמרה." },
-                )
-                if (settingsOpen) settings()
+                if (isDestroyed || isFinishing || generation != lookupGeneration) return@post
+                lookup = null
+                done(result)
             }
         }
     }
 
-    private fun open(url: String, entry: Recent? = null) {
+    private fun applySource(choice: SourceChoice): String {
+        address = choice.site
+        alternative = choice.alternative
+        if (alternative) return "מקור חלופי להפעלה זו בלבד · " + address.host
+        preferences.edit().putString("site-home", address.home).apply()
+        return "כתובת Cinejoy נבדקה וזמינה · " + address.host
+    }
+
+    private fun open(url: String, entry: Recent? = null, attempted: Set<String> = emptySet()) {
+        cancelLookup()
         site?.dispose()
         resetPlayer()
         currentRoute = ""
@@ -304,16 +458,27 @@ class MainActivity : Activity() {
             this, address, timer, ::routeChanged, ::watchChanged, ::browse, ::nativeSeek, ::nativeControl,
             ::rememberCaption,
             onLoading = { loading -> busy?.visibility = if (loading) View.VISIBLE else View.GONE },
-            onError = ::showLoadError,
+            onError = { message, recover ->
+                val failed = site
+                timer.post {
+                    if (!isDestroyed && site === failed) {
+                        val page = currentRoute.takeIf(address::contains) ?: url
+                        showLoadError(message, page, if (recover) attempted else null)
+                    }
+                }
+            },
+            onFullscreen = ::fullscreenChanged,
+            onRotate = ::rotatePlayback,
         )
         site = browser
         stage.addView(browser, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        chrome = PlayerChrome(this, ::activate)
-        stage.addView(chrome, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        chrome = if (BuildConfig.TOUCH_UI) null else PlayerChrome(this, ::activate).also {
+            stage.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
         busy = ProgressBar(this)
         stage.place(busy!!, dp(38), dp(38), Gravity.CENTER)
         if (!browser.supportsControls) {
-            showLoadError("נדרש עדכון ל־Android System WebView כדי להפעיל את השלט והנגן.")
+            showLoadError("נדרש עדכון ל־Android System WebView כדי להפעיל את הנגן.")
             return
         }
         val configured = runCatching {
@@ -324,11 +489,35 @@ class MainActivity : Activity() {
         if (!configured) showLoadError("רכיב הדפדפן אינו מצליח להפעיל את החיבור ל־Cinejoy. אפשר לנסות לעדכן אותו.")
     }
 
-    private fun showLoadError(message: String) {
-        val reload = site?.page?.takeIf(address::contains) ?: resumedFrom?.page?.let(address::watchUrl) ?: address.home
+    private fun showLoadError(message: String, reload: String = resumedFrom?.page?.let(address::watchUrl) ?: address.home,
+        attempted: Set<String>? = null) {
         saveProgress()
         val resume = resumedFrom ?: watch?.let { recents.find(it.media) }?.takeUnless(Recent::finished)
+        resumedFrom = resume
         resetPlayer()
+        site?.dispose()
+        val media = Media.from(reload)
+        if (attempted != null && attempted.size < 5 && lookup == null && media?.catIds == null) {
+            busy?.visibility = View.VISIBLE
+            val info = label(if (allowAlternatives) "בודק את Cinejoy ומקורות תואמים…" else "בודק כתובת עדכנית של Cinejoy…",
+                17f, TvColor.accent).apply { gravity = Gravity.CENTER }
+            stage.place(info, MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER) { topMargin = dp(78) }
+            val previous = address
+            val excluded = attempted.toMutableSet()
+            if (alternative) excluded.add(address.home)
+            if (media?.season != null) excluded.add("https://catflix.mov/")
+            findSource(excluded) { choice ->
+                stage.removeView(info)
+                if (choice == null) {
+                    showLoadError(message + " לא נמצא מקור זמין שעבר את הבדיקה.", reload)
+                } else {
+                    val status = applySource(choice)
+                    if (!previous.sameSite(address)) Toast.makeText(this, status, Toast.LENGTH_LONG).show()
+                    open(address.watchUrl(reload), resume, attempted + previous.home + address.home)
+                }
+            }
+            return
+        }
         busy?.visibility = View.GONE
         errorView?.let(stage::removeView)
         val error = LinearLayout(this).apply {
@@ -337,19 +526,19 @@ class MainActivity : Activity() {
             background = panel(TvColor.surface, 16)
             val pad = dp(20)
             setPadding(pad, pad, pad, pad)
-            addView(label("החיבור ל־Cinejoy", 23f, bold = true))
+            addView(label("החיבור ל־" + siteName, 23f, bold = true))
             addView(label(message, 16f, TvColor.secondary), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 bottomMargin = dp(18)
             })
             addView(action("נסה שוב", primary = true) { open(reload, resume) })
-            addView(action("הגדרות כתובת Cinejoy") { settings() })
+            addView(action("הגדרות מקורות צפייה") { settings() })
             addView(action("חזרה למסך הבית") { home() }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
                 topMargin = dp(6)
             })
         }
         errorView = error
-        stage.place(error, dp(425), WRAP_CONTENT, Gravity.CENTER)
-        error.getChildAt(2).requestFocus()
+        stage.place(error, panelWidth(425), WRAP_CONTENT, Gravity.CENTER)
+        if (!BuildConfig.TOUCH_UI) error.getChildAt(2).requestFocus()
     }
 
     private fun routeChanged(page: String) {
@@ -373,10 +562,16 @@ class MainActivity : Activity() {
         saveProgress()
         resetPlayer()
         site?.web?.requestFocus()
-        site?.pointer?.show(true)
+        if (!BuildConfig.TOUCH_UI) site?.pointer?.show(true)
     }
 
     private fun resetPlayer() {
+        if (BuildConfig.TOUCH_UI) {
+            mobileGestures.reset()
+            updatePageFullscreen(false)
+            restoreOrientation()
+        }
+        gestureBounds = null
         resetCaptionAttempts()
         closeOriginalControls()
         stopNative(false)
@@ -390,6 +585,7 @@ class MainActivity : Activity() {
         meter.reset()
         speed = null
         watch = null
+        stage.keepScreenOn = false
         requestedPosition = null
         requestedUntil = 0L
         lastSaved = 0L
@@ -412,14 +608,25 @@ class MainActivity : Activity() {
             requestedPosition = null
         }
         watch = model
-        if (model.hasPlayback) site?.pointer?.show(false)
+        if (BuildConfig.TOUCH_UI) {
+            updatePageFullscreen(data.optBoolean("touchFullscreen"))
+            stage.keepScreenOn = model.hasPlayback && !model.paused && !model.ended
+            val bounds = data.optJSONArray("touchGestureBounds")
+            val top = bounds?.optDouble(0)?.toFloat() ?: Float.NaN
+            val bottom = bounds?.optDouble(1)?.toFloat() ?: Float.NaN
+            gestureBounds = if (model.hasPlayback && !model.ended && top in 0f..1f && bottom in 0f..1f &&
+                bottom - top >= .12f) top..bottom else null
+        }
+        if (model.hasPlayback) site?.pointer?.show(address.pointerPlayer && originalControls)
         if (before == null) startMeter()
         val browser = site ?: return
         if (captionAttempts == 0) applyPreferredCaption(browser, model)
         if (native != null) {
             native.updateOverlays(data.optString("nativeCaption").take(1200), model.prompt)
-        } else if (model.hasPlayback && model.dimension.first > 0) {
-            if (!data.optBoolean("fixed2160p") || !startNative(browser, model)) browser.preferPlaybackFullscreen(model.player)
+        } else if (!BuildConfig.TOUCH_UI && model.hasPlayback && model.dimension.first > 0) {
+            if (address.catalog == null && (!data.optBoolean("fixed2160p") || !startNative(browser, model))) {
+                browser.preferPlaybackFullscreen(model.player)
+            }
         }
         val entry = resumedFrom
         if (!resumePending && entry?.media == model.media) {
@@ -536,6 +743,12 @@ class MainActivity : Activity() {
         clearOkPress()
         dismissChrome()
         originalControls = true
+        if (address.pointerPlayer) {
+            browser.pointer.show(true)
+            browser.send("originalControls", model.player, mapOf("open" to true))
+            renewOriginalControls()
+            return
+        }
         val request = ++originalRequest
         val native = nativePlayback != null
         if (native) browser.alpha = 0f
@@ -560,6 +773,7 @@ class MainActivity : Activity() {
         originalControls = false
         timer.removeCallbacks(hideOriginal)
         site?.let { browser ->
+            if (address.pointerPlayer) browser.pointer.show(false)
             if (nativePlayback?.isReady == true) browser.alpha = 0f
             browser.overlayNativePlayback(false)
             browser.send("originalControls", values = mapOf("open" to false))
@@ -581,7 +795,7 @@ class MainActivity : Activity() {
         timer.removeCallbacks(pollSpeed)
         meter.reset()
         speed = null
-        if (isForeground && watch != null) timer.post(pollSpeed)
+        if (!BuildConfig.TOUCH_UI && isForeground && watch != null) timer.post(pollSpeed)
     }
 
     private fun qualityLabel(value: String) = when (value) {
@@ -620,6 +834,10 @@ class MainActivity : Activity() {
     }
 
     private fun message(value: String) {
+        if (BuildConfig.TOUCH_UI) {
+            if (isForeground) Toast.makeText(this, value, Toast.LENGTH_SHORT).show()
+            return
+        }
         timer.removeCallbacks(hideMessage)
         chrome?.message(value)
         timer.postDelayed(hideMessage, 1750)
@@ -737,11 +955,15 @@ class MainActivity : Activity() {
             id == "next" -> nextEpisode()
             id == "quality" && !qualityRequest -> {
                 val model = watch ?: return
+                if (address.pointerPlayer) {
+                    site?.let { showOriginalControls(it, model) }
+                    return
+                }
                 qualityRequest = command("qualities") { result ->
                     qualityRequest = false
                     if (watch?.media != model.media || chrome?.mode != ChromeMode.ACTIONS) return@command
                     val list = result.optJSONArray("levels")
-                    val options = if (list == null) emptyList() else (0 until list.length()).mapNotNull { index ->
+                    val options = if (list == null) emptyList() else (0 until minOf(list.length(), 32)).mapNotNull { index ->
                         list.optString(index).takeIf { it == "Auto" || it.matches(Regex("\\d{3,4}p")) }
                     }
                     val actions = options.map { "level:" + it to qualityLabel(it) } + ("servers" to "שרת צפייה")
@@ -790,7 +1012,22 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (BuildConfig.TOUCH_UI && ::stage.isInitialized) {
+            val bounds = gestureBounds.takeIf { isForeground && errorView == null && site?.editing != true }
+            if (mobileGestures.consumes(event, bounds) {
+                    val canceled = MotionEvent.obtain(event)
+                    try {
+                        canceled.action = MotionEvent.ACTION_CANCEL
+                        super.dispatchTouchEvent(canceled)
+                    } finally { canceled.recycle() }
+                }) return true
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (BuildConfig.TOUCH_UI) return super.dispatchKeyEvent(event)
         if (Build.VERSION.SDK_INT < 33 && event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) back()
             return true
@@ -821,6 +1058,10 @@ class MainActivity : Activity() {
             return true
         }
         if (originalControls && (arrow || ok)) {
+            if (address.pointerPlayer) {
+                renewOriginalControls()
+                return browser.pointer.handle(event, arrow, ok) || super.dispatchKeyEvent(event)
+            }
             if (down && (event.repeatCount == 0 || arrow && event.repeatCount % 3 == 0)) {
                 renewOriginalControls()
                 if (ok) command("originalActivate")

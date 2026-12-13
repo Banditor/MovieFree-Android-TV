@@ -5,16 +5,39 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
-internal data class Media(val id: String, val season: Int? = null, val episode: Int? = null) {
-    val key: String get() = if (season == null) "movie/$id" else "tv/$id/$season/$episode"
+internal data class Media(val id: String, val season: Int? = null, val episode: Int? = null, val catIds: String? = null) {
+    val key: String get() = if (catIds != null) "catflix/$id/$catIds" else if (season == null) "movie/$id" else "tv/$id/$season/$episode"
     val episodeLabel: String? get() = season?.let { "עונה $it · פרק $episode" }
 
     companion object {
         private val movie = Regex("/watch/movie/(\\d{1,12})/?")
         private val episode = Regex("/watch/(?:tv|series)/(\\d{1,12})/(\\d{1,3})/(\\d{1,4})/?")
+        private val seven = Regex("/(movie|tv)/([0-9]{1,12})/watch/?")
+        private val fly = Regex("/(movie|tv)/([0-9]{1,12})/?")
+        private val catMovie = Regex("/(?:media|tv/watch)/tmdb-movie-([0-9]{1,12})(?:-[^/]{0,200})?/?")
+        private val catShow = Regex("/(?:media|tv/watch)/tmdb-tv-([0-9]{1,12})(?:-[^/]{0,200})?/([0-9]{1,12}/[0-9]{1,12})/?")
 
         fun from(url: String): Media? {
             val uri = httpsUri(url) ?: return null
+            val catalog = Catalog.forHost(uri.host)
+            if (catalog == Catalog.CAT) {
+                catMovie.matchEntire(uri.rawPath)?.let { return Media(it.groupValues[1]) }
+                val (id, ids) = catShow.matchEntire(uri.rawPath)?.destructured ?: return null
+                return Media(id, catIds = ids)
+            }
+            if (catalog == Catalog.SEVEN || catalog == Catalog.FLY) {
+                val route = if (catalog == Catalog.FLY) fly else seven
+                val (type, id) = route.matchEntire(uri.rawPath)?.destructured ?: return null
+                if (type == "movie") return Media(id)
+                val query = uri.rawQuery.orEmpty().split('&')
+                fun number(name: String, max: Int): Int? {
+                    val values = query.filter { it.substringBefore('=') == name }
+                    if (values.isEmpty()) return 1
+                    val value = values.singleOrNull()?.substringAfter('=', "") ?: return null
+                    return value.takeIf { it.length in 1..max && it.all { c -> c in '0'..'9' } }?.toInt()
+                }
+                return Media(id, number("season", 3) ?: return null, number("episode", 4) ?: return null)
+            }
             movie.matchEntire(uri.path)?.let { return Media(it.groupValues[1]) }
             episode.matchEntire(uri.path)?.destructured?.let { (id, season, episode) ->
                 return Media(id, season.toInt(), episode.toInt())

@@ -1,11 +1,20 @@
 const host = window.CinejoyTvHost;
 if (!host || window.top !== window) return;
+const touchPlayer = typeof movieFreeTouchPlayback !== 'undefined' && movieFreeTouchPlayback;
 const documentId = Math.random().toString(36).slice(2);
 const emit = (type, payload = {}) => host.postMessage(JSON.stringify({
   type, document: documentId, page: location.href, ...payload,
 }));
-const mediaPath = /^\/watch\/(?:movie\/\d{1,12}|(?:tv|series)\/\d{1,12}\/\d{1,3}\/\d{1,4})\/?$/;
+const siteHost = location.hostname.replace(/^www\./, '');
+const flyStream = siteHost === 'flystream.net';
+const catflix = siteHost === 'catflix.mov';
+const pointerPlayer = flyStream || catflix;
+const mediaPath = flyStream ? /^\/(?:movie|tv)\/\d{1,12}\/?$/ :
+  catflix ? /^\/(?:media|tv\/watch)\/tmdb-(?:movie-\d{1,12}(?:-[^/]+)?|tv-\d{1,12}(?:-[^/]+)?\/\d{1,12}\/\d{1,12})\/?$/ :
+  /^\/watch\/(?:movie\/\d{1,12}|(?:tv|series)\/\d{1,12}\/\d{1,3}\/\d{1,4})\/?$/;
 const episodePath = /^\/watch\/(?:tv|series)\/(\d+)\/(\d+)\/(\d+)\/?$/;
+const isEpisode = () => flyStream ? location.pathname.startsWith('/tv/') :
+  catflix ? location.pathname.includes('/tmdb-tv-') : episodePath.test(location.pathname);
 const captionName = /^(?:subtitles|captions|כתוביות)$/i;
 const offName = /^(?:off|disabled|none|כבוי|ללא כתוביות)$/i;
 const hebrewName = /^(?:he|heb|iw)(?:[-_].*)?$|^(?:hebrew|עברית)(?=$|[\s(\d])/i;
@@ -18,7 +27,7 @@ const failure = reason => ({ok: false, reason});
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const checked = node => node.matches('[aria-checked="true"],[aria-selected="true"],[aria-current="true"],[aria-pressed="true"],[data-selected="true"],[data-state="checked"],[data-state="active"],.selected');
 const selectionNodes = 'button,[role="button"],[role="option"],[role="radio"],[role="menuitemradio"],[role="menuitem"],[data-value]';
-const playerScope = node => node?.closest('.player-root,[data-player-root],[data-media-player]') || node?.parentElement?.parentElement || document;
+const playerScope = node => node?.closest('.player-root,[data-player-root],[data-media-player],#player-slot,.rp-player') || node?.parentElement?.parentElement || document;
 let route = '';
 let mediaNode = null;
 let root = null;
@@ -41,6 +50,22 @@ let nextUnavailable = false;
 let pendingJobs = 0;
 let jobs = Promise.resolve();
 let toolbar = null;
+let touchControls = null;
+let touchOpenPanel = null;
+let touchFullscreen = null;
+const displayModes = {contain: 'רגיל', fill: 'התאמה למסך', cover: 'מלא וחיתוך'};
+const displayCycle = Object.keys(displayModes);
+const displayModeKey = 'moviefree:video-fit';
+let touchFit = 'contain';
+if (touchPlayer) {
+  try {
+    const saved = localStorage.getItem(displayModeKey);
+    if (Object.hasOwn(displayModes, saved)) touchFit = saved;
+  } catch (_) {}
+}
+let touchZoom = 1;
+let touchPinch = null;
+let touchGestureBounds = null;
 let titleBar = null;
 let activeFrame = false;
 let playbackFocus = false;
@@ -52,6 +77,7 @@ let selectingOriginalSource = false;
 const originalMenuSelector = '[role="dialog"],[role="menu"],[role="listbox"],.settings-popover';
 const seekSelector = 'input[aria-label="Seek Video" i],[role="slider"][aria-label="Seek Video" i]';
 const subtitleFile = /\.(?:srt|vtt|ass|ssa|sub)(?:\s|$)/i;
+const fullscreenName = /^(?:(?:enter|exit)\s+)?full\s*screen(?:\b|$)|^(?:יציאה מ)?מסך מלא$/i;
 subtitleDecoder(() => mediaPath.test(location.pathname) ? Date.now() < hebrewLoadUntil : null);
 
 if (typeof PerformanceObserver === 'function' && PerformanceObserver.supportedEntryTypes.includes('resource')) {
@@ -233,6 +259,8 @@ function current([page, player, node]) {
 function resetPage() {
   navigation.clear();
   bind(null);
+  touchFullscreen = null;
+  touchZoom = 1;
   route = location.href;
   nextHref = '';
   nextUnavailable = false;
@@ -252,15 +280,21 @@ function bind(node) {
   monitor?.abort();
   clearFullscreenArm();
   toolbar?.removeAttribute('data-cinejoy-tv-transport');
+  removeTouchControls();
   titleBar?.removeAttribute('data-cinejoy-tv-title-bar');
   toolbar = null;
   titleBar = null;
   root?.removeAttribute?.('data-cinejoy-tv-frame');
+  mediaNode?.removeAttribute('data-moviefree-video');
+  mediaNode?.removeAttribute('data-moviefree-fit');
+  mediaNode?.style.removeProperty('--moviefree-zoom');
   root = node && playerScope(node);
   mediaNode = node;
   serial++;
   activeFrame = false;
   playbackFocus = false;
+  touchPinch = null;
+  touchGestureBounds = null;
   captionPick = null;
   siteCaptionStatus = null;
   siteCaptionTrackLabel = '';
@@ -268,6 +302,7 @@ function bind(node) {
   renderedHebrew = null;
   if (!node) return;
   root?.setAttribute?.('data-cinejoy-tv-frame', '');
+  if (touchPlayer) node.setAttribute('data-moviefree-video', '');
   monitor = new AbortController();
   const options = {signal: monitor.signal};
   const rendered = new MutationObserver(records => {
@@ -302,6 +337,7 @@ function videoOnPage() {
   if (!mediaPath.test(location.pathname)) return null;
   if (nativeClock && mediaNode?.isConnected) return mediaNode;
   return Array.from(document.querySelectorAll('video')).filter(node => {
+    if (flyStream && (node.matches('.ambient,[loop]') || node.closest('.trailer,[data-trailer]'))) return false;
     const box = node.getBoundingClientRect();
     return box.width >= 120 && box.height >= 70 && (node.readyState > 0 || node.currentSrc || node.src) && visible(node);
   }).sort((a, b) => Number(a.paused) - Number(b.paused) || b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0] || null;
@@ -325,6 +361,8 @@ function seek(seconds) {
 }
 
 function catalogTitle() {
+  if (pointerPlayer) return normalized(document.title.replace(/^Watch\s+/i, '')
+    .replace(/(?:\s+Online Free)?\s*[-|–]\s*(?:Watch Free\s*\|\s*)?(?:Catflix|Fly\s*Stream).*$/i, ''));
   const control = root && buttons(root).find(node => /^view details for /i.test(controlLabel(node)));
   const candidates = [
     control ? controlLabel(control).replace(/^view details for /i, '') : '',
@@ -372,7 +410,7 @@ function introPrompt() {
 
 function activatePrompt(type) {
   if (type && type !== 'intro' && type !== 'next') return false;
-  const next = type !== 'intro' && episodePath.test(location.pathname) ? nextPrompt() : null;
+  const next = type !== 'intro' && isEpisode() ? nextPrompt() : null;
   const control = next || (type !== 'next' && introPrompt());
   if (!control) return false;
   control.click();
@@ -396,7 +434,8 @@ function linkedNext(scope) {
 }
 
 function menuOpener(names) {
-  return root && buttons(root).find(node => enabled(node) && names.test(normalized(node.getAttribute('aria-label') || node.title)));
+  return root && buttons(root).find(node => enabled(node) && !node.hasAttribute('data-moviefree-toolbar-button') &&
+    names.test(normalized(node.getAttribute('aria-label') || node.title)));
 }
 
 async function availableOpener(names) {
@@ -407,7 +446,7 @@ async function availableOpener(names) {
   for (let attempt = 0; attempt < 4; attempt++) {
     await sleep(65);
     if (!current(identity)) return null;
-    hideOriginalTransport();
+    identifySiteControls();
     opener = menuOpener(names);
     if (opener && visible(opener)) return opener;
   }
@@ -423,15 +462,15 @@ function wakeSiteControls() {
   return true;
 }
 
-function hideOriginalTransport() {
+function identifySiteControls() {
   if (!root || !mediaNode || !activeFrame && mediaNode.readyState < 2) return;
   const settings = menuOpener(/^settings$|^הגדרות$/i);
   const subtitles = menuOpener(captionName);
-  if (!settings || !subtitles) return;
+  if (!settings || (!subtitles && !touchPlayer)) return;
   const seekControl = root.querySelector(seekSelector);
   const playControl = !seekControl && menuOpener(/^(?:play|pause|נגן|השהה)$/i);
   let controls = settings.parentElement;
-  while (controls && controls !== root && (!controls.contains(subtitles) ||
+  while (controls && controls !== root && (subtitles && !controls.contains(subtitles) ||
       seekControl && !controls.contains(seekControl) || playControl && !controls.contains(playControl))) {
     controls = controls.parentElement;
   }
@@ -441,6 +480,7 @@ function hideOriginalTransport() {
     toolbar = controls;
     toolbar.setAttribute('data-cinejoy-tv-transport', '');
   }
+  if (touchPlayer && toolbar?.isConnected) updateTouchControls(settings, subtitles);
   if (!titleBar?.isConnected) {
     const back = menuOpener(/^(?:back|חזרה)$/i);
     const details = menuOpener(/^view details for /i);
@@ -455,18 +495,39 @@ function hideOriginalTransport() {
 
 const playerStyle = document.createElement('style');
 playerStyle.textContent = '[data-cinejoy-tv-quiet]{opacity:0!important;pointer-events:none!important}' +
-  '.player-root[data-cinejoy-tv-frame],[data-player-root][data-cinejoy-tv-frame]{position:fixed!important;inset:0!important;width:100%!important;height:100%!important;max-width:none!important;max-height:none!important}' +
-  '[data-cinejoy-tv-frame] > .absolute.inset-0.pointer-events-none[style*="linear-gradient(90deg"]:has(:is(img[alt],h1,h2,h3)):not(:has(video,[role="dialog"],[data-next-episode-overlay])){display:none!important}' +
-  '[data-cinejoy-tv-transport],[data-cinejoy-tv-title-bar]{opacity:0!important;pointer-events:none!important}' +
-  '[data-cinejoy-tv-transport]:has([data-next-episode-overlay],[role="dialog"]:not([data-cinejoy-tv-quiet])){opacity:1!important;pointer-events:auto!important}' +
-  '[data-cinejoy-tv-original] [data-cinejoy-tv-transport]{opacity:1!important;pointer-events:auto!important;visibility:visible!important}' +
+  'html:not([data-moviefree-touch]) :is(.player-root,[data-player-root])[data-cinejoy-tv-frame]{position:fixed!important;inset:0!important;width:100%!important;height:100%!important;max-width:none!important;max-height:none!important}' +
+  'html:not([data-moviefree-touch]) [data-cinejoy-tv-frame] > .absolute.inset-0.pointer-events-none[style*="linear-gradient(90deg"]:has(:is(img[alt],h1,h2,h3)):not(:has(video,[role="dialog"],[data-next-episode-overlay])){display:none!important}' +
+  'html:not([data-moviefree-touch]) :is([data-cinejoy-tv-transport],[data-cinejoy-tv-title-bar]){opacity:0!important;pointer-events:none!important}' +
+  'html:not([data-moviefree-touch]) [data-cinejoy-tv-transport]:has([data-next-episode-overlay],[role="dialog"]:not([data-cinejoy-tv-quiet])){opacity:1!important;pointer-events:auto!important}' +
+  'html [data-cinejoy-tv-original] [data-cinejoy-tv-transport]{opacity:1!important;pointer-events:auto!important;visibility:visible!important}' +
   'html[data-cinejoy-tv-native-ui],html[data-cinejoy-tv-native-ui] body{background:transparent!important}' +
   'html[data-cinejoy-tv-native-ui] body{visibility:hidden}' +
   `html[data-cinejoy-tv-native-ui] [data-cinejoy-tv-original] :is(${originalMenuSelector}){visibility:visible}` +
   'html[data-cinejoy-tv-native-ui] [data-cinejoy-tv-transport] :is([aria-label="Fullscreen" i],[aria-label="Picture in Picture" i]){visibility:hidden}' +
   'video::cue,.lp-subtitle{font-family:system-ui,"Noto Sans Hebrew",Arial,sans-serif}' +
-  '[data-cinejoy-tv-caption-task]:not([data-cinejoy-tv-original]) div:has(button[aria-label="Subtitles" i]):has(button[aria-label="Settings" i]):has(:is(input,[role="slider"])[aria-label="Seek Video" i]):not(:has(video)){opacity:0!important}';
-const attachPlayerStyle = () => (document.head || document.documentElement)?.append(playerStyle);
+  'html:not([data-moviefree-touch]) [data-cinejoy-tv-caption-task]:not([data-cinejoy-tv-original]) div:has(button[aria-label="Subtitles" i]):has(button[aria-label="Settings" i]):has(:is(input,[role="slider"])[aria-label="Seek Video" i]):not(:has(video)){opacity:0!important}' +
+  'html[data-moviefree-fullscreen],html[data-moviefree-fullscreen] body{overflow:hidden!important;background:#000!important}' +
+  'html[data-moviefree-fullscreen] :is([data-cinejoy-tv-frame],[data-moviefree-video]){position:fixed!important;inset:0!important;width:100dvw!important;height:100dvh!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;box-sizing:border-box!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important}' +
+  'html[data-moviefree-fullscreen] [data-cinejoy-tv-frame]{overflow:clip!important;background:#000!important;z-index:2147483000}' +
+  'html[data-moviefree-fullscreen] [data-moviefree-video]{object-fit:contain!important;object-position:center!important;scale:var(--moviefree-zoom,1)!important;transform-origin:center!important;touch-action:pan-x pan-y}' +
+  'html[data-moviefree-fullscreen] [data-moviefree-fit="cover"]{object-fit:cover!important}' +
+  'html[data-moviefree-fullscreen] [data-moviefree-fit="fill"]{object-fit:fill!important}' +
+  'html[data-moviefree-touch] [data-cinejoy-tv-transport]:has([data-moviefree-display-held],[data-moviefree-display-status]:not(:empty),[data-moviefree-player-panel]:not([hidden])){opacity:1!important;pointer-events:auto!important}' +
+  '[data-moviefree-player-panel]{position:absolute;right:8px;bottom:calc(100% + 6px);box-sizing:border-box;max-width:calc(100% - 16px);max-height:60dvh;overflow:auto;width:288px;display:grid;gap:4px;direction:rtl;padding:8px;border:1px solid #ffffff26;border-radius:15px;background:#171522f7;color:#fff;font:500 14px system-ui,sans-serif;box-shadow:0 6px 24px #0008;touch-action:manipulation}' +
+  '[data-moviefree-caption-status]{padding:7px 9px 4px;font-weight:700;line-height:1.35;overflow-wrap:anywhere}' +
+  '[data-moviefree-player-panel] button,[data-moviefree-toolbar-button]{min-block-size:44px;min-inline-size:44px;padding:0 8px;border:0;border-radius:9px;color:#fff;background:transparent;font:600 13px system-ui,sans-serif;touch-action:manipulation}' +
+  '[data-moviefree-player-panel] button{display:block;text-align:start;background:#ffffff0e}' +
+  ':is([data-moviefree-player-panel] button,[data-moviefree-toolbar-button]):is(:active,[aria-pressed="true"]){background:#ffffff2b}' +
+  '[data-moviefree-rotate]{font-size:22px}' +
+  '[data-moviefree-display-trigger]{user-select:none;-webkit-touch-callout:none}' +
+  '[data-moviefree-display-status]{position:absolute;right:8px;bottom:calc(100% + 6px);padding:8px 12px;border-radius:9px;background:#171522f7;color:#fff;font:600 14px system-ui,sans-serif;pointer-events:none}' +
+  '[data-moviefree-display-status]:empty,[data-cinejoy-tv-transport]:has([data-moviefree-player-panel]:not([hidden])) [data-moviefree-display-status]{display:none}' +
+  '[data-moviefree-toolbar-button]{flex:none;white-space:nowrap}' +
+  '[data-moviefree-player-panel][hidden],[data-moviefree-player-panel] button[hidden],[data-moviefree-toolbar-button][hidden]{display:none!important}';
+const attachPlayerStyle = () => {
+  document.documentElement.toggleAttribute('data-moviefree-touch', touchPlayer);
+  (document.head || document.documentElement).append(playerStyle);
+};
 if (document.documentElement) attachPlayerStyle();
 else document.addEventListener('DOMContentLoaded', attachPlayerStyle, {once: true});
 
@@ -503,7 +564,7 @@ function setOriginalControls(show, native = false) {
     navigation.playbackScope(null);
     return true;
   }
-  hideOriginalTransport();
+  identifySiteControls();
   if (!toolbar?.isConnected) return false;
   originalControls = true;
   root.setAttribute('data-cinejoy-tv-original', '');
@@ -514,8 +575,17 @@ function setOriginalControls(show, native = false) {
 }
 
 document.addEventListener('click', event => {
-  if (!originalControls) return;
   const button = event.target.closest?.(selectionNodes);
+  if (touchPlayer && event.isTrusted && mediaNode) {
+    if (handleTouchControl(button, event)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      sync();
+      return;
+    }
+    requestAnimationFrame(() => sync());
+  }
+  if (!originalControls && !(touchPlayer && event.isTrusted && !root?.hasAttribute?.('data-cinejoy-tv-caption-task'))) return;
   if (!button || !root?.contains(button)) return;
   if (toolbar?.contains(button) && /^(?:settings|subtitles|servers|כתוביות|הגדרות|שרתים)$/i.test(controlLabel(button))) {
     originalOpener = button;
@@ -696,8 +766,13 @@ function standardCaptions(mode, preferred) {
   return captionSuccess(target, list.length);
 }
 
-async function siteCaptions(opener, mode, preferred) {
+async function siteCaptions(opener, mode, preferred, viaSettings = false) {
   return useMenu(opener, async (choices, scope, identity) => {
+    if (viaSettings) {
+      const languages = await choices(node => /^(?:subtitles|captions|כתוביות)(?:\s|$)/i.test(label(node)));
+      if (!languages.length || !current(identity)) return failure('unavailable');
+      languages[0].click();
+    }
     let options = await choices(node => hebrewName.test(label(node)));
     if (!current(identity)) return failure('stale');
     if (!options.length) return failure('noHebrew');
@@ -737,6 +812,7 @@ async function siteCaptions(opener, mode, preferred) {
 }
 
 async function applyCaptions(mode, preferred) {
+  if (pointerPlayer) return standardCaptions(mode, preferred);
   if (mode === 'auto' && preferred?.startsWith('track:')) {
     const result = standardCaptions(mode, preferred);
     if (result.key === preferred) return result;
@@ -745,8 +821,316 @@ async function applyCaptions(mode, preferred) {
   if (opener) {
     const result = await siteCaptions(opener, mode, preferred);
     if (result.ok || result.reason === 'stale') return result;
+  } else if (touchPlayer) {
+    const settings = await availableOpener(/^(?:settings|הגדרות)$/i);
+    if (settings) {
+      const result = await siteCaptions(settings, mode, preferred, true);
+      if (result.ok || result.reason === 'stale') return result;
+    }
   }
   return standardCaptions(mode, preferred);
+}
+
+function selectCaption(mode, preferred) {
+  const identity = sourceTag();
+  return perform(async () => {
+    if (!current(identity)) return failure('stale');
+    if (mode === 'auto' && (originalControls || touchPlayer && (originalMenu() || touchOpenPanel))) {
+      return failure('unavailable');
+    }
+    const scope = root;
+    scope.setAttribute('data-cinejoy-tv-caption-task', '');
+    try {
+      const picked = await applyCaptions(mode, preferred);
+      if (current(identity) && picked.ok && (mode !== 'auto' || !preferred)) rememberCaption(picked.key);
+      return picked;
+    } finally {
+      scope.removeAttribute('data-cinejoy-tv-caption-task');
+    }
+  });
+}
+
+function removeTouchControls() {
+  if (!touchControls) return;
+  setTouchPanel(null);
+  const {captions: {trigger, panel}, display, fullscreen, rotate, siteSubtitle, siteFullscreen} = touchControls;
+  if (!siteSubtitle) trigger.remove();
+  else {
+    trigger.removeAttribute('data-moviefree-subtitle-trigger');
+    trigger.removeAttribute('aria-controls');
+    trigger.removeAttribute('aria-expanded');
+  }
+  if (!siteFullscreen) fullscreen.remove();
+  else fullscreen.removeAttribute('aria-pressed');
+  rotate.remove();
+  display.hold.dismiss();
+  display.trigger.remove();
+  display.panel.remove();
+  panel.remove();
+  touchControls = null;
+}
+
+function makeTouchButton(text) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = text;
+  return button;
+}
+
+function makeTouchPanel(trigger, name, label, id) {
+  const panel = document.createElement('div');
+  panel.id = id;
+  panel.setAttribute('data-moviefree-player-panel', '');
+  panel.setAttribute(name, '');
+  panel.setAttribute('role', 'group');
+  panel.setAttribute('aria-label', label);
+  panel.hidden = true;
+  trigger.setAttribute('aria-controls', id);
+  trigger.setAttribute('aria-expanded', 'false');
+  toolbar.append(panel);
+  return panel;
+}
+
+function chooseDisplayMode(mode) {
+  if (mode) {
+    touchFit = mode;
+    try { localStorage.setItem(displayModeKey, mode); } catch (_) {}
+  }
+  setTouchZoom(1);
+  setTouchPanel(null);
+  sync();
+}
+
+function installDisplayHold(trigger) {
+  const status = document.createElement('output');
+  status.setAttribute('data-moviefree-display-status', '');
+  toolbar.append(status);
+  let press = null;
+  let timer = 0;
+  let clearStatus = 0;
+  let skipClick = false;
+  const cancel = () => {
+    clearTimeout(timer);
+    press = null;
+    trigger.removeAttribute('data-moviefree-display-held');
+  };
+  trigger.addEventListener('pointerdown', event => {
+    if (!event.isTrusted || !event.isPrimary || event.button !== 0) return;
+    cancel();
+    skipClick = false;
+    press = {id: event.pointerId, x: event.clientX, y: event.clientY};
+    trigger.setAttribute('data-moviefree-display-held', '');
+    timer = setTimeout(() => {
+      if (!trigger.isConnected || !touchFullscreen || originalMenu()) return;
+      skipClick = true;
+      const mode = displayCycle[(displayCycle.indexOf(touchFit) + 1) % displayCycle.length];
+      chooseDisplayMode(mode);
+      status.textContent = displayModes[mode];
+      clearTimeout(clearStatus);
+      clearStatus = setTimeout(() => { status.textContent = ''; }, 1100);
+    }, 480);
+  });
+  trigger.addEventListener('pointermove', event => {
+    if (event.pointerId !== press?.id) return;
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) {
+      skipClick = true;
+      cancel();
+    }
+  });
+  for (const type of ['pointerup', 'pointercancel', 'pointerleave']) {
+    trigger.addEventListener(type, event => { if (event.pointerId === press?.id) cancel(); });
+  }
+  trigger.addEventListener('contextmenu', event => event.preventDefault());
+  return {
+    consumeClick(event) {
+      if (!skipClick || event.detail === 0) return false;
+      skipClick = false;
+      return true;
+    },
+    dismiss() {
+      cancel();
+      clearTimeout(clearStatus);
+      status.remove();
+    },
+  };
+}
+
+function updateTouchControls(settings, originalSubtitleButton) {
+  const siteSubtitle = originalSubtitleButton && visible(originalSubtitleButton) ? originalSubtitleButton : null;
+  const siteFullscreen = menuOpener(fullscreenName) || null;
+  if (touchControls?.bar === toolbar && touchControls.siteSubtitle === siteSubtitle &&
+      touchControls.siteFullscreen === siteFullscreen && touchControls.captions.trigger.isConnected) return;
+  removeTouchControls();
+  const newToolbarButton = (text, anchor) => {
+    const button = makeTouchButton(text);
+    button.setAttribute('data-moviefree-toolbar-button', '');
+    anchor.before(button);
+    return button;
+  };
+  const trigger = siteSubtitle || newToolbarButton('CC', settings);
+  if (!siteSubtitle) trigger.setAttribute('aria-label', 'בחירת קובץ בעברית');
+  trigger.setAttribute('data-moviefree-subtitle-trigger', '');
+  const fullscreen = siteFullscreen || newToolbarButton('⛶', settings);
+  const rotate = newToolbarButton('⟳', fullscreen);
+  rotate.setAttribute('data-moviefree-rotate', '');
+  const displayTrigger = newToolbarButton('תצוגה', rotate);
+  displayTrigger.setAttribute('data-moviefree-display-trigger', '');
+
+  const panel = makeTouchPanel(trigger, 'data-moviefree-captions', 'כתוביות בעברית', 'moviefree-hebrew-subtitles');
+  const status = document.createElement('span');
+  status.setAttribute('data-moviefree-caption-status', '');
+  status.setAttribute('aria-live', 'polite');
+  panel.append(status);
+  for (const [mode, description] of [
+    ['previous', 'קובץ עברית קודם'], ['next', 'קובץ עברית הבא'],
+  ]) {
+    const button = makeTouchButton(description);
+    button.setAttribute('data-moviefree-caption-step', mode);
+    button.addEventListener('click', async event => {
+      event.stopPropagation();
+      const result = await selectCaption(mode);
+      if (!panel.isConnected || result.reason === 'stale') return;
+      status.textContent = result.ok ? touchCaptionStatus() : 'אין קובצי עברית זמינים';
+      sync('', true);
+    });
+    panel.append(button);
+  }
+  if (siteSubtitle) {
+    const all = makeTouchButton('כל הכתוביות');
+    all.addEventListener('click', event => {
+      event.stopPropagation();
+      setTouchPanel(null);
+      originalOpener = siteSubtitle;
+      originalHebrew = false;
+      siteSubtitle.click();
+    });
+    panel.append(all);
+  }
+  const displayPanel = makeTouchPanel(displayTrigger, 'data-moviefree-display', 'תצוגת וידאו', 'moviefree-display');
+  const setFit = event => {
+    event.stopPropagation();
+    chooseDisplayMode(event.currentTarget.dataset.moviefreeFitOption);
+  };
+  for (const [fit, label] of Object.entries(displayModes)) {
+    const button = makeTouchButton(label);
+    button.setAttribute('data-moviefree-fit-option', fit);
+    button.addEventListener('click', setFit);
+    displayPanel.append(button);
+  }
+  const resetZoom = makeTouchButton('איפוס זום');
+  resetZoom.setAttribute('data-moviefree-zoom-reset', '');
+  resetZoom.addEventListener('click', setFit);
+  displayPanel.append(resetZoom);
+  touchControls = {
+    bar: toolbar, captions: {panel, trigger, status},
+    display: {panel: displayPanel, trigger: displayTrigger, resetZoom, hold: installDisplayHold(displayTrigger)},
+    fullscreen, rotate, siteSubtitle, siteFullscreen,
+  };
+  applyTouchViewport(!!touchFullscreen);
+}
+
+function touchCaptionStatus() {
+  return captionPick ? `עברית · קובץ ${captionPick.index + 1} מתוך ${captionPick.count}` : 'כתוביות בעברית';
+}
+
+function setTouchPanel(next) {
+  if (touchOpenPanel === next) return false;
+  if (touchOpenPanel) {
+    touchOpenPanel.panel.hidden = true;
+    touchOpenPanel.trigger.setAttribute('aria-expanded', 'false');
+  }
+  touchOpenPanel = next;
+  if (next) {
+    if (next.status) next.status.textContent = touchCaptionStatus();
+    else {
+      next.resetZoom.hidden = touchZoom === 1;
+      for (const button of next.panel.querySelectorAll('[data-moviefree-fit-option]')) {
+        button.setAttribute('aria-pressed', String(button.dataset.moviefreeFitOption === touchFit));
+      }
+    }
+    next.panel.hidden = false;
+    next.trigger.setAttribute('aria-expanded', 'true');
+  }
+  return true;
+}
+
+function handleTouchControl(button, event) {
+  if (!touchControls) return false;
+  const {captions, display, fullscreen, rotate} = touchControls;
+  if (button === display.trigger && display.hold.consumeClick(event)) return true;
+  const panel = button === captions.trigger ? captions : button === display.trigger ? display : null;
+  if (panel && !originalMenu()) return setTouchPanel(panel === touchOpenPanel ? null : panel);
+  if (touchOpenPanel && !touchOpenPanel.panel.contains(event.target)) setTouchPanel(null);
+  if (button === fullscreen) {
+    touchFullscreen = !touchFullscreen;
+    return true;
+  }
+  if (button === rotate) {
+    touchFullscreen = true;
+    sync();
+    emit('rotate', {player: String(serial)});
+    return true;
+  }
+  return false;
+}
+
+function applyTouchViewport(fullscreen) {
+  if (!touchPlayer) return;
+  document.documentElement.toggleAttribute('data-moviefree-fullscreen', fullscreen);
+  if (mediaNode) {
+    if (mediaNode.getAttribute('data-moviefree-fit') !== touchFit) mediaNode.setAttribute('data-moviefree-fit', touchFit);
+    if (mediaNode.style.getPropertyValue('--moviefree-zoom') !== String(touchZoom)) setTouchZoom(touchZoom);
+  }
+  if (!touchControls) return;
+  const {fullscreen: button, display, rotate} = touchControls;
+  if (button.getAttribute('aria-pressed') !== String(fullscreen)) {
+    button.setAttribute('aria-label', fullscreen ? 'יציאה ממסך מלא' : 'מסך מלא');
+    button.setAttribute('aria-pressed', String(fullscreen));
+  }
+  if (display.trigger.hidden === fullscreen) display.trigger.hidden = !fullscreen;
+  const direction = innerWidth > innerHeight ? 'סיבוב למסך אורך' : 'סיבוב למסך רוחב';
+  if (rotate.getAttribute('aria-label') !== direction) {
+    rotate.setAttribute('aria-label', direction);
+    rotate.title = direction;
+  }
+}
+
+function exitTouchFullscreen() {
+  if (!touchFullscreen) return false;
+  touchFullscreen = false;
+  return true;
+}
+
+function setTouchZoom(scale) {
+  touchZoom = scale;
+  mediaNode?.style.setProperty('--moviefree-zoom', String(scale));
+}
+
+function pinchVideo(event) {
+  if (!event.isTrusted) return;
+  const [first, second] = event.touches;
+  const twoFingers = event.touches.length === 2;
+  const span = twoFingers ? Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY) : 0;
+  if (!touchPinch) {
+    if (event.type !== 'touchstart' || !touchFullscreen || !touchGestureBounds || !twoFingers || span < 8) return;
+    if (!Array.from(event.touches).every(touch => {
+      const y = touch.clientY / innerHeight;
+      return y >= touchGestureBounds[0] && y < touchGestureBounds[1] && root?.contains(touch.target) &&
+        !toolbar?.contains(touch.target) && !titleBar?.contains(touch.target);
+    })) return;
+    touchPinch = {span, zoom: touchZoom, active: true};
+  }
+  if (event.cancelable) event.preventDefault();
+  event.stopImmediatePropagation();
+  if (event.type === 'touchcancel' || event.touches.length === 0) {
+    touchPinch = null;
+    return;
+  }
+  if (!twoFingers || !touchFullscreen || !touchGestureBounds) touchPinch.active = false;
+  if (touchPinch.active && event.type === 'touchmove') {
+    const scale = Math.round(touchPinch.zoom * span / touchPinch.span * 1000) / 1000;
+    setTouchZoom(Math.max(1, Math.min(4, scale)));
+  }
 }
 
 function qualityLabel(node) {
@@ -882,6 +1266,7 @@ function sync(event = '', force = false) {
   const found = videoOnPage();
   if (found !== mediaNode) bind(found);
   if (!mediaNode) {
+    applyTouchViewport(false);
     if (published !== 'none') {
       published = 'none';
       emit('browse');
@@ -894,15 +1279,29 @@ function sync(event = '', force = false) {
     navigation.clear();
     if (document.activeElement?.matches(actionable)) document.activeElement.blur();
   }
-  if (originalControls && !mediaNode.paused) wakeSiteControls();
-  hideOriginalTransport();
-  const episode = episodePath.test(location.pathname);
+  if (touchPlayer && !pointerPlayer && hasPlayback && touchFullscreen === null) touchFullscreen = true;
+  applyTouchViewport(!!touchFullscreen);
+  if ((originalControls || touchOpenPanel) && !mediaNode.paused) wakeSiteControls();
+  if (!pointerPlayer) identifySiteControls();
+  const episode = isEpisode();
   if (episode && !nextHref) nextHref = linkedNext(root) || linkedNext(document);
   refreshMedia();
   repairLoadedHebrew();
   const ranges = [];
   for (let index = 0; index < Math.min(mediaNode.seekable.length, 32); index++) {
     ranges.push([mediaNode.seekable.start(index), mediaNode.seekable.end(index)]);
+  }
+  const prompt = episode && nextPrompt() ? 'next' : introPrompt() ? 'intro' : '';
+  if (prompt === 'next') setTouchPanel(null);
+  const touchMenuOpen = touchPlayer && (!!originalMenu() || !!touchOpenPanel);
+  touchGestureBounds = null;
+  if (touchPlayer && hasPlayback && !touchMenuOpen && !prompt && innerHeight > 0) {
+    const box = (touchFullscreen ? root : mediaNode).getBoundingClientRect();
+    const headerBottom = titleBar && perceived(titleBar, root) ? titleBar.getBoundingClientRect().bottom : 0;
+    const footerTop = toolbar && perceived(toolbar, root) ? toolbar.getBoundingClientRect().top : innerHeight;
+    const top = Math.max(0, box.top, headerBottom) / innerHeight;
+    const bottom = Math.min(innerHeight, box.bottom, footerTop) / innerHeight;
+    if (bottom > top) touchGestureBounds = [top, bottom];
   }
   const state = {
     player: String(serial), title: catalogTitle(), poster: posterUrl(), ready: mediaNode.readyState,
@@ -912,8 +1311,8 @@ function sync(event = '', force = false) {
     captionsOn: captionsEnabled(),
     fixed2160p: fixed2160p(),
     nativeCaption: nativeCaptionText(),
-    nextAvailable: episode && (!nextUnavailable || Boolean(activeNext() || nextHref)),
-    prompt: episode && nextPrompt() ? 'next' : introPrompt() ? 'intro' : '',
+    nextAvailable: episode && ((!pointerPlayer && !nextUnavailable) || Boolean(activeNext() || nextHref || prompt === 'next')),
+    prompt, touchGestureBounds, touchFullscreen: !!touchFullscreen,
   };
   const text = JSON.stringify(state);
   if (force || text !== published) {
@@ -961,7 +1360,9 @@ host.onmessage = async event => {
     case 'focus': navigation.initial(); break;
     case 'move': navigation.move(data.direction); break;
     case 'activate': result.editing = navigation.activate(); break;
-    case 'back': result.handled = closeSitePrompt() || navigation.back(); break;
+    case 'back':
+      result.handled = setTouchPanel(null) || closeSitePrompt() || navigation.back() || exitTouchFullscreen();
+      break;
     case 'resume':
       if (!(data.seconds >= 0)) result = failure('unavailable');
       else {
@@ -989,6 +1390,11 @@ host.onmessage = async event => {
           if (data.paused === false) mediaNode.play().catch(() => {});
           break;
         case 'originalControls': {
+          if (pointerPlayer) {
+            originalControls = data.open === true;
+            if (originalControls) wakeSiteControls();
+            break;
+          }
           const request = ++originalRequest;
           if (data.open === true) {
             const identity = sourceTag();
@@ -1027,21 +1433,8 @@ host.onmessage = async event => {
         case 'next': if (!(await goNext())) result = failure('next'); break;
         case 'prompt': if (!activatePrompt(data.action)) result = failure('unavailable'); break;
         case 'caption': {
-          const identity = sourceTag();
           if (!['next', 'previous', 'auto'].includes(data.mode)) result = failure('unavailable');
-          else result = await perform(async () => {
-            if (!current(identity)) return failure('stale');
-            if (data.mode === 'auto' && originalControls) return failure('unavailable');
-            const scope = root;
-            scope.setAttribute('data-cinejoy-tv-caption-task', '');
-            try {
-              const picked = await applyCaptions(data.mode, data.preferred);
-              if (current(identity) && picked.ok && (data.mode !== 'auto' || !data.preferred)) rememberCaption(picked.key);
-              return picked;
-            } finally {
-              scope.removeAttribute('data-cinejoy-tv-caption-task');
-            }
-          });
+          else result = await selectCaption(data.mode, data.preferred);
           break;
         }
         case 'qualities': case 'quality': {
@@ -1068,6 +1461,12 @@ function onDocument() {
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', onDocument, {once: true});
 else onDocument();
 window.addEventListener('pagehide', () => mediaNode && sync('pagehide', true));
+if (touchPlayer) {
+  window.addEventListener('resize', () => mediaNode && sync());
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+    window.addEventListener(type, pinchVideo, {capture: true, passive: false});
+  }
+}
 document.addEventListener('focusin', () => {
   if (navigation.editing()) emit('editingStarted');
 });

@@ -5,6 +5,8 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
 import android.view.Gravity
 import android.view.View
@@ -41,6 +43,9 @@ internal fun Context.focusSurface(primary: Boolean = false) = StateListDrawable(
     addState(intArrayOf(), panel(if (primary) TvColor.accent else TvColor.surface))
 }
 
+internal fun tapSurface(background: Drawable): Drawable = if (BuildConfig.TOUCH_UI)
+    RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), background, null) else background
+
 internal fun Context.label(
     value: CharSequence, size: Float, color: Int = TvColor.primary, bold: Boolean = false,
 ) = TextView(this).apply {
@@ -55,11 +60,11 @@ internal fun Context.label(
 internal fun Context.action(value: String, primary: Boolean = false, run: () -> Unit) =
     label(value, 17f, if (primary) TvColor.background else TvColor.primary, true).apply {
         id = View.generateViewId()
-        background = focusSurface(primary)
+        background = tapSurface(focusSurface(primary))
         isFocusable = true
-        isFocusableInTouchMode = true
+        isFocusableInTouchMode = !BuildConfig.TOUCH_UI
         isClickable = true
-        minimumHeight = dp(46)
+        minimumHeight = dp(if (BuildConfig.TOUCH_UI) 48 else 46)
         setPaddingRelative(dp(16), dp(8), dp(16), dp(8))
         gravity = Gravity.CENTER
         setOnClickListener { run() }

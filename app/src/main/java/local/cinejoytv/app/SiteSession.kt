@@ -6,7 +6,13 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Handler
 import android.view.View
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
+import android.webkit.SafeBrowsingResponse
+import android.webkit.ServiceWorkerController
 import android.webkit.SslErrorHandler
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -15,6 +21,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
@@ -30,7 +37,9 @@ internal class SiteSession(
     private val onNativeControl: (String, String, Double) -> Unit,
     private val onCaptionSelected: (String, String) -> Unit,
     private val onLoading: (Boolean) -> Unit,
-    private val onError: (String) -> Unit,
+    private val onError: (String, Boolean) -> Unit,
+    private val onFullscreen: (Boolean) -> Unit,
+    private val onRotate: (String, String) -> Unit,
 ) : FrameLayout(context) {
     private data class Request(val callback: (JSONObject) -> Unit)
 
@@ -53,6 +62,18 @@ internal class SiteSession(
         private set
     private val clearFullscreenPending = Runnable { fullscreenPending = false }
     private var mainError = false
+    private val loadTimeout = Runnable {
+        if (!dead && !mainError) {
+            if (!connected) fail("האתר לא הגיב בזמן.", recover = true)
+            else {
+                // A successful HTTP response and our injected 'ready' event can still mean a blank SPA.
+                val current = frameId
+                web.evaluateJavascript("!!document.querySelector('a[href],button,input,iframe,video,[role=button]')") {
+                    if (it == "false" && current == frameId) fail("ממשק האתר לא נטען.", recover = true)
+                }
+            }
+        }
+    }
     private var firstCommit = true
     var editing = false
         set(value) {
@@ -73,29 +94,48 @@ internal class SiteSession(
         web.setBackgroundColor(Color.BLACK)
         web.isFocusable = true
         web.isFocusableInTouchMode = true
+        web.importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        web.setOnLongClickListener { true }
+        web.setDownloadListener { _, _, _, _, _ -> }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)
+        ServiceWorkerController.getInstance().serviceWorkerWebSettings.apply {
+            allowFileAccess = false
+            allowContentAccess = false
+        }
         web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             allowFileAccess = false
             allowContentAccess = false
+            setGeolocationEnabled(false)
             javaScriptCanOpenWindowsAutomatically = false
-            setSupportMultipleWindows(false)
+            // Route new windows to WebChromeClient's default denial, never into the current page.
+            setSupportMultipleWindows(true)
             mediaPlaybackRequiresUserGesture = false
             useWideViewPort = true
+            loadWithOverviewMode = BuildConfig.TOUCH_UI
             mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
             safeBrowsingEnabled = true
         }
         web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                request.isForMainFrame && !address.contains(request.url.toString())
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val blocked = !address.allowsNavigation(request.url.toString(), request.isForMainFrame)
+                if (blocked && request.isForMainFrame && request.isRedirect && !connected) {
+                    fail("האתר הפנה לכתובת אחרת.", recover = true)
+                }
+                return blocked
+            }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (!address.allowsNavigation(request.url.toString(), request.isForMainFrame)) {
+                    return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), null)
+                }
                 val route = watchDocument
                 if (route.isNotEmpty() && !request.isForMainFrame && request.method == "GET" &&
                     request.url.host == "subs2.wing.st") {
                     subtitleReader?.invoke(request.url.toString())?.let { return it }
                 }
-                val source = nativeMaster(request.url.toString())
+                val source = if (BuildConfig.TOUCH_UI) null else nativeMaster(request.url.toString())
                 if (route.isNotEmpty() && source != null) handler.post {
                     if (!dead && watchDocument == route) mediaSource = source
                 }
@@ -103,9 +143,14 @@ internal class SiteSession(
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                if (dead) return
-                mainError = false
+                if (dead || mainError) return
+                if (!address.contains(url)) {
+                    view.stopLoading()
+                    fail("הניווט מחוץ לכתובת Cinejoy נחסם.")
+                    return
+                }
                 disconnect()
+                handler.postDelayed(loadTimeout, 20_000)
                 onRoute(url)
                 onLoading(true)
             }
@@ -125,20 +170,33 @@ internal class SiteSession(
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (request.isForMainFrame) fail("לא ניתן להתחבר ל־Cinejoy כרגע.")
+                if (request.isForMainFrame) fail("לא ניתן להתחבר לאתר כרגע.",
+                    recover = error.errorCode in setOf(ERROR_HOST_LOOKUP, ERROR_CONNECT, ERROR_IO,
+                        ERROR_TIMEOUT, ERROR_REDIRECT_LOOP, ERROR_PROXY_AUTHENTICATION, ERROR_UNKNOWN))
             }
 
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, error: WebResourceResponse) {
                 if (request.isForMainFrame && error.statusCode >= 400) {
-                    fail("Cinejoy החזיר שגיאה (" + error.statusCode + ").")
+                    val root = request.url.path.orEmpty() in setOf("", "/")
+                    fail("האתר החזיר שגיאה (" + error.statusCode + ").",
+                        recover = error.statusCode >= 500 || error.statusCode == 408 ||
+                            address.catalog != null && error.statusCode == 403 ||
+                            root && error.statusCode in setOf(404, 410))
                 }
             }
 
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 handler.cancel()
                 if (error.url == view.url || error.url == view.originalUrl) {
-                    fail("לא ניתן לאמת את החיבור המאובטח ל־Cinejoy.")
+                    fail("לא ניתן לאמת את החיבור המאובטח לאתר.")
                 }
+            }
+
+            override fun onSafeBrowsingHit(
+                view: WebView, request: WebResourceRequest, threatType: Int, callback: SafeBrowsingResponse,
+            ) {
+                callback.backToSafety(false)
+                if (request.isForMainFrame) fail("העמוד נחסם על ידי הגלישה הבטוחה.")
             }
 
             override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
@@ -148,6 +206,18 @@ internal class SiteSession(
             }
         }
         web.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest) = request.deny()
+
+            override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) =
+                callback.invoke(origin, false, false)
+
+            override fun onShowFileChooser(
+                webView: WebView, filePathCallback: ValueCallback<Array<Uri>>, fileChooserParams: FileChooserParams,
+            ): Boolean {
+                filePathCallback.onReceiveValue(null)
+                return true
+            }
+
             override fun onShowCustomView(view: View, callback: CustomViewCallback) {
                 if (customView != null) {
                     callback.onCustomViewHidden()
@@ -159,6 +229,7 @@ internal class SiteSession(
                 fullscreenPending = false
                 addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
                 web.visibility = GONE
+                onFullscreen(true)
             }
 
             override fun onHideCustomView() {
@@ -169,17 +240,29 @@ internal class SiteSession(
             WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             supportsControls = true
             WebViewCompat.addWebMessageListener(web, "CinejoyTvHost", address.origins) { view, message, origin, main, handle ->
-                if (!dead && !mainError && main && view === web) receive(origin, message.data, handle)
+                if (!dead && !mainError && main && view === web && message.type == WebMessageCompat.TYPE_STRING) {
+                    receive(origin, message.data, handle)
+                }
             }
-            val script = listOf("site-navigation.js", "subtitle-text.js", "site-player.js").joinToString("\n") { asset ->
-                context.assets.open(asset).bufferedReader().use { it.readText() }
+            fun script(vararg names: String): String {
+                val source = names.joinToString("\n") { asset ->
+                    context.assets.open(asset).bufferedReader().use { it.readText() }
+                }
+                return "(() => {\nconst movieFreeTouchPlayback = ${BuildConfig.TOUCH_UI};\n$source\n})();"
             }
-            WebViewCompat.addDocumentStartJavaScript(web, "(() => {\n$script\n})();", address.origins)
+            if (address.sevenMovies) {
+                // Only the top-level site has a WebMessageListener. The embedded player has none.
+                WebViewCompat.addDocumentStartJavaScript(web, script("seven-catalog.js"), address.origins)
+                WebViewCompat.addDocumentStartJavaScript(web,
+                    script("site-navigation.js", "subtitle-text.js", "seven-player.js"), setOf("https://embed.vidrift.net"))
+            } else WebViewCompat.addDocumentStartJavaScript(web,
+                script("site-navigation.js", "subtitle-text.js", "site-player.js"), address.origins)
         }
     }
 
     fun open(url: String) {
         if (!address.contains(url)) return
+        handler.postDelayed(loadTimeout, 20_000)
         web.loadUrl(url)
         web.requestFocus()
     }
@@ -265,10 +348,13 @@ internal class SiteSession(
         if (id != frameId || page != framePage) return
         when (type) {
             "watch" -> onWatch(page, data)
-            "stream" -> nativeMaster(data.optString("url"))?.let { mediaSource = it }
-            "nativeSeek" -> onNativeSeek(data.optString("player"), data.optDouble("seconds"))
-            "nativeControl" -> onNativeControl(data.optString("player"), data.optString("action"), data.optDouble("value"))
+            "stream" -> if (!BuildConfig.TOUCH_UI) nativeMaster(data.optString("url"))?.let { mediaSource = it }
+            "nativeSeek" -> if (!BuildConfig.TOUCH_UI) onNativeSeek(data.optString("player"), data.optDouble("seconds"))
+            "nativeControl" -> if (!BuildConfig.TOUCH_UI) onNativeControl(
+                data.optString("player"), data.optString("action"), data.optDouble("value"),
+            )
             "captionSelected" -> onCaptionSelected(data.optString("player"), data.optString("key"))
+            "rotate" -> onRotate(page, data.optString("player"))
             "browse" -> onBrowse()
             "result" -> requests.remove(data.optInt("request"))?.callback?.invoke(data)
             "editingStarted" -> editing = true
@@ -277,6 +363,7 @@ internal class SiteSession(
     }
 
     private fun disconnect() {
+        handler.removeCallbacks(loadTimeout)
         frameId = ""
         framePage = ""
         watchDocument = ""
@@ -287,12 +374,12 @@ internal class SiteSession(
         pointer.show(false)
     }
 
-    private fun fail(message: String) {
+    private fun fail(message: String, recover: Boolean = false) {
         if (dead || mainError) return
         mainError = true
         disconnect()
         onLoading(false)
-        onError(message)
+        onError(message, recover)
     }
 
     fun exitFullscreen(): Boolean {
@@ -304,6 +391,7 @@ internal class SiteSession(
         val callback = customCallback
         customCallback = null
         callback?.onCustomViewHidden()
+        onFullscreen(false)
         return true
     }
 

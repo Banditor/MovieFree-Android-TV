@@ -8,6 +8,20 @@ import org.junit.Test
 
 class CinejoyAddressTest {
     @Test
+    fun keepsLocalResourcesAndExternalAppLinksOutOfWebViewNavigation() {
+        val address = CinejoyAddress.parse("https://cinejoy.example/")!!
+        assertTrue(address.allowsNavigation("https://www.cinejoy.example/watch/movie/12", mainFrame = true))
+        assertFalse(address.allowsNavigation("https://cdn.example/player", mainFrame = true))
+        assertTrue(address.allowsNavigation("https://cdn.example/player", mainFrame = false))
+        assertTrue(address.allowsNavigation("about:blank", mainFrame = false))
+        assertTrue(address.allowsNavigation("blob:https://cdn.example/video", mainFrame = false))
+        for (url in listOf("http://cinejoy.example/", "file:///local.txt", "content://documents/item", "intent://other-app")) {
+            assertFalse(address.allowsNavigation(url, mainFrame = true))
+            assertFalse(address.allowsNavigation(url, mainFrame = false))
+        }
+    }
+
+    @Test
     fun readsTheNamedEntryFromTheAggregatorsSection() {
         val address = CinejoyAddress.fromDirectory(
             """

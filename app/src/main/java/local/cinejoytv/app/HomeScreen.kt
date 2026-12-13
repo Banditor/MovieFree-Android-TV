@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -25,6 +26,7 @@ import kotlin.math.roundToInt
 internal class HomeScreen(
     context: Context,
     address: CinejoyAddress,
+    siteName: String,
     entries: List<Recent>,
     favoriteMedia: Set<Media>,
     showingFavorites: Boolean,
@@ -38,8 +40,9 @@ internal class HomeScreen(
     remove: (Recent) -> Unit,
     settings: () -> Unit,
 ) : ScrollView(context) {
-    private val columns = 4
-    private val coverHeight = ((resources.configuration.screenWidthDp - 120) * 9 / (columns * 16))
+    private val touch = BuildConfig.TOUCH_UI
+    private val columns = if (touch) (resources.configuration.screenWidthDp / 215).coerceIn(2, 4) else 4
+    private val coverHeight = ((resources.configuration.screenWidthDp - (if (touch) 44 else 120)) * 9 / (columns * 16))
         .coerceIn(78, 148)
     private val cyan = 0xFF45F2FA.toInt()
     private val muted = 0xFFC7BDD7.toInt()
@@ -52,7 +55,8 @@ internal class HomeScreen(
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutDirection = LAYOUT_DIRECTION_RTL
-            setPaddingRelative(context.dp(38), context.dp(26), context.dp(38), context.dp(38))
+            val edge = context.dp(if (touch) 16 else 38)
+            setPaddingRelative(edge, context.dp(if (touch) 16 else 26), edge, edge)
         }
         addView(body, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         val header = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
@@ -62,28 +66,49 @@ internal class HomeScreen(
             clipToOutline = true
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        val brand = context.label(context.getString(R.string.app_name), 34f, bold = true).apply {
+        val brand = context.label(context.getString(R.string.app_name), if (touch) 24f else 34f, bold = true).apply {
             layoutDirection = LAYOUT_DIRECTION_LTR
             textDirection = TEXT_DIRECTION_LTR
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setPadding(context.dp(12), 0, context.dp(12), 0)
         }
-        val configure = context.action("הגדרות", run = settings).apply {
-            background = tileSurface()
+        val configure = if (touch) ImageButton(context).apply {
+            id = View.generateViewId()
+            setImageResource(R.drawable.tv_settings)
+            contentDescription = "הגדרות"
+            background = tapSurface(tileSurface())
+            setPadding(context.dp(13), context.dp(13), context.dp(13), context.dp(13))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setOnClickListener { settings() }
+        } else context.action("הגדרות", run = settings).apply {
+            background = tapSurface(tileSurface())
             setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.tv_settings, 0, 0, 0)
             compoundDrawablePadding = context.dp(8)
         }
-        header.addView(mark, LinearLayout.LayoutParams(context.dp(49), context.dp(49)))
+        val iconSize = context.dp(if (touch) 38 else 49)
+        header.addView(mark, LinearLayout.LayoutParams(iconSize, iconSize))
         header.addView(brand, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
             gravity = Gravity.CENTER_VERTICAL
         })
-        header.addView(configure, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        val settingsSize = if (touch) context.dp(48) else WRAP_CONTENT
+        header.addView(configure, LinearLayout.LayoutParams(settingsSize, settingsSize))
         body.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        if (touch) {
+            body.addView(context.action("פתיחת " + siteName, primary = true, run = openSite),
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(16) })
+            body.addView(context.action(if (showingFavorites) "חזרה לצפיות האחרונות" else "מועדפים",
+                run = changeCollection), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                    topMargin = context.dp(8)
+                })
+        }
 
         val section = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
         val heading = if (showingFavorites) "מועדפי צפייה" else "10 הצפיות האחרונות"
         section.addView(context.label(heading, 21f, bold = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        if (entries.isNotEmpty()) {
+        if (entries.isNotEmpty() && !touch) {
             section.addView(context.label("לחיצה ארוכה על OK לאפשרויות צפייה", 13f, muted))
         }
         body.addView(section, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
@@ -91,8 +116,8 @@ internal class HomeScreen(
             bottomMargin = context.dp(12)
         })
 
-        val open = shortcut("כניסה ל־Cinejoy", "▶", 0xFF4A1F76.toInt(), 0xFF21225A.toInt(), openSite)
-        val collection = if (showingFavorites) {
+        val open = if (touch) null else shortcut("כניסה ל־" + siteName, "▶", 0xFF4A1F76.toInt(), 0xFF21225A.toInt(), openSite)
+        val collection = if (touch) null else if (showingFavorites) {
             shortcut("חזרה לצפיות האחרונות", "↶", 0xFF343362.toInt(), 0xFF252246.toInt(), changeCollection)
         } else {
             shortcut("מועדפים", "★", 0xFF5A194D.toInt(), 0xFF291744.toInt(), changeCollection)
@@ -132,17 +157,25 @@ internal class HomeScreen(
                     this.progress = (entry.position / entry.duration * max).roundToInt()
                 }
                 cover.place(progress, MATCH_PARENT, context.dp(6), Gravity.BOTTOM)
-                setOnLongClickListener {
+                val showOptions: () -> Unit = {
                     val options = if (favorite) "הסר ממועדפים" else "הוסף למועדפים"
                     val actions = if (showingFavorites) arrayOf(options) else arrayOf(options, "הסר מהצפיות האחרונות")
                     AlertDialog.Builder(context).setTitle(entry.title).setItems(actions) { _, index ->
                         if (index == 0) toggleFavorite(entry) else remove(entry)
                     }.show()
-                    true
+                }
+                setOnLongClickListener { showOptions(); true }
+                if (touch) {
+                    val options = context.action("⋮", run = showOptions).apply {
+                        textSize = 23f
+                        setPadding(0, 0, 0, 0)
+                        contentDescription = "אפשרויות צפייה עבור ${entry.title}"
+                    }
+                    cover.place(options, context.dp(48), context.dp(48), Gravity.TOP or Gravity.END)
                 }
             }
         }
-        val cards = listOf(open) + watchCards + collection
+        val cards = listOfNotNull(open) + watchCards + listOfNotNull(collection)
         cards.chunked(columns).forEach { items ->
             val row = LinearLayout(context)
             body.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
@@ -165,10 +198,11 @@ internal class HomeScreen(
                 else -> tile.id
             }
         }
-        configure.nextFocusDownId = open.id
+        cards.firstOrNull()?.let { configure.nextFocusDownId = it.id }
 
         if (entries.isEmpty()) {
-            val empty = if (showingFavorites) "חזור לצפיות האחרונות והחזק OK על כרטיס כדי לשמור אותו."
+            val empty = if (showingFavorites && touch) "כדי לשמור כותר, פתח את אפשרויות הצפייה שלו ובחר מועדפים."
+                else if (showingFavorites) "חזור לצפיות האחרונות והחזק OK על כרטיס כדי לשמור אותו."
                 else "סרטים ופרקים שתצפה בהם יופיעו כאן."
             body.addView(context.label(empty, 16f, muted))
         }
@@ -179,17 +213,17 @@ internal class HomeScreen(
             collectionInFocus -> collection
             else -> open
         }
-        selected.post { selected.requestFocus() }
+        if (!touch) selected?.post { selected.requestFocus() }
     }
 
     private fun card(title: String, activate: () -> Unit, detail: String = "") = LinearLayout(context).apply {
         id = View.generateViewId()
         orientation = LinearLayout.VERTICAL
-        background = tileSurface()
+        background = tapSurface(tileSurface())
         val padding = context.dp(5)
         setPadding(padding, padding, padding, padding)
         isFocusable = true
-        isFocusableInTouchMode = true
+        isFocusableInTouchMode = !touch
         setOnClickListener { activate() }
         contentDescription = title
         addView(context.label(title, 16f, bold = true).apply {

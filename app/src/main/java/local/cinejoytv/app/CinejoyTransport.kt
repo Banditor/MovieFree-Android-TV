@@ -6,6 +6,7 @@ import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -59,17 +60,27 @@ internal class CinejoyTransport : AutoCloseable {
         .followSslRedirects(false)
         .callTimeout(12, TimeUnit.SECONDS)
         .build()
+    private val probeClient = directoryClient.newBuilder()
+        .callTimeout(6, TimeUnit.SECONDS)
+        .build()
     val mediaClient: OkHttpClient = directoryClient.newBuilder()
         .followRedirects(true)
         .callTimeout(0, TimeUnit.SECONDS)
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .addInterceptor { chain ->
-            if (!chain.request().url.isHttps) throw IOException("HTTPS media required")
+            if (!allowedMediaUrl(chain.request().url)) throw IOException("Public HTTPS media required")
             chain.proceed(chain.request())
         }
         .addNetworkInterceptor { chain ->
             val response = chain.proceed(chain.request())
+            if (response.isRedirect) {
+                val next = response.header("Location")?.let(response.request.url::resolve)
+                if (next == null || !allowedMediaUrl(next)) {
+                    response.close()
+                    throw IOException("Blocked media redirect")
+                }
+            }
             val body = response.body
             if (body == null) response else response.newBuilder().body(object : ResponseBody() {
                 private val counted = object : ForwardingSource(body.source()) {
@@ -106,16 +117,23 @@ internal class CinejoyTransport : AutoCloseable {
         return true
     }
 
-    fun refreshSite(current: CinejoyAddress): CinejoyAddress {
-        val document = getText(DIRECTORY_URL, 1_250_000, prefixOnly = false) { false }
-        val found = CinejoyAddress.fromDirectory(document)
-            ?: throw IOException("לא נמצאה כתובת ברורה של Cinejoy ב־FMHY")
-        val candidate = if (current.sameSite(found)) current else found
-        val homepage = getText(candidate.home, 65_536, prefixOnly = true, candidate::contains)
-        if (!CinejoyAddress.isCinejoyPage(homepage)) {
-            throw IOException("הכתובת של Cinejoy לא עברה אימות")
+    fun refreshSite(excluded: Set<String>, allowAlternatives: Boolean, requested: Catalog?): SourceChoice? {
+        val listed = CinejoyAddress.directory(getText(DIRECTORY_URL, 1_250_000))
+        val directory = if (requested != null) SourceDirectory(null, listed.alternatives.filter { it.catalog == requested }) else listed
+        return chooseSource(directory, excluded, allowAlternatives) { candidate, primary ->
+            try {
+                if (candidate.sevenMovies && !primary) PlayerContract.sevenMovies { path ->
+                    val origin = if (path == "/embed2/play") checkNotNull(CinejoyAddress.parse("https://embed.vidrift.net/"))
+                        else candidate
+                    getText(origin.home.dropLast(1) + path, 524_288, origin)
+                } else PlayerContract.matches(primary, candidate.catalog) { path ->
+                    val limit = if (path == "/") 65_536 else 262_144
+                    getText(candidate.home.dropLast(1) + path, limit, candidate)
+                }
+            } catch (_: IOException) {
+                false
+            }
         }
-        return candidate
     }
 
     fun readHebrewSubtitle(url: String): WebResourceResponse? {
@@ -135,22 +153,32 @@ internal class CinejoyTransport : AutoCloseable {
     }
 
     private fun getText(
-        url: String, maxBytes: Int, prefixOnly: Boolean, allowedRedirect: (String) -> Boolean,
+        url: String, maxBytes: Int, candidate: CinejoyAddress? = null,
     ): String {
         var target = url.toHttpUrl()
+        val client = if (candidate == null) directoryClient else probeClient
         repeat(3) {
+            if (Thread.currentThread().isInterrupted || listener.isClosed) throw IOException("Cancelled")
             val request = Request.Builder().url(target).get().build()
-            directoryClient.newCall(request).execute().use { response ->
+            client.newCall(request).execute().use { response ->
                 if (response.code in setOf(301, 302, 303, 307, 308)) {
                     val next = response.header("Location")?.let(target::resolve)
-                    if (next == null || !allowedRedirect(next.toString())) throw IOException("Unexpected redirect")
+                    if (candidate == null || next == null || !candidate.contains(next.toString()) ||
+                        next.encodedPath != target.encodedPath || next.query != null || next.fragment != null) {
+                        throw IOException("Unexpected redirect")
+                    }
                     target = next
                 } else {
-                    if (!response.isSuccessful) throw IOException("HTTP " + response.code)
-                    val source = response.body?.source() ?: throw IOException("Empty response")
-                    val limit = maxBytes.toLong()
-                    if (source.request(limit + 1) && !prefixOnly) throw IOException("Response exceeded the limit")
-                    return source.readString(minOf(source.buffer.size, limit), Charsets.UTF_8)
+                    if (response.code != 200) throw IOException("HTTP " + response.code)
+                    val body = response.body ?: throw IOException("Empty response")
+                    val type = body.contentType()?.subtype
+                    if (candidate != null && (if (!target.encodedPath.endsWith(".js")) type != "html"
+                            else type !in setOf("javascript", "x-javascript", "ecmascript"))) {
+                        throw IOException("Unexpected content")
+                    }
+                    val source = body.source()
+                    if (source.request(maxBytes + 1L)) throw IOException("Response exceeded the limit")
+                    return source.readUtf8()
                 }
             }
         }
@@ -226,6 +254,7 @@ internal class CinejoyTransport : AutoCloseable {
     }
 
     private fun resolve(host: String): List<InetAddress> {
+        if (CinejoyAddress.parse("https://$host/") == null) throw UnknownHostException(host)
         val now = SystemClock.elapsedRealtime()
         if (addresses.size > 400) addresses.entries.removeIf { it.value.expires <= now }
         return addresses.compute(host) { _, cached ->
@@ -300,7 +329,11 @@ private fun readDestination(input: InputStream): String {
     throw IOException("HTTPS CONNECT required")
 }
 
-private fun publicIpv4(address: InetAddress): Boolean {
+internal fun allowedMediaUrl(url: HttpUrl): Boolean =
+    url.isHttps && url.port == 443 && url.username.isEmpty() && url.password.isEmpty() &&
+        CinejoyAddress.parse("https://" + url.host + "/") != null
+
+internal fun publicIpv4(address: InetAddress): Boolean {
     val ip = address.address
     if (ip.size != 4) return false
     val first = ip[0].toInt() and 255

@@ -2,9 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -23,16 +22,51 @@ const executable = chromePaths.find(existsSync);
 assert.ok(executable, 'Set CINEJOY_CHROME to a Chrome or Chromium executable.');
 
 const server = createServer((request, response) => {
-  const playback = request.url.startsWith('/watch/');
+  const playback = ['/watch/', '/movie/', '/media/'].some(prefix => request.url.startsWith(prefix));
   response.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
+  if (request.url.startsWith('/tv/')) return response.end('<title>Watch Demo – 7Movies</title>' +
+    '<iframe src="' + frameOrigin + '/embed2/play#type=tv&id=21&season=1&episode=2"></iframe>');
   response.end(playback ? episode : catalog);
 });
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const base = 'http://127.0.0.1:' + server.address().port;
-const profile = await mkdtemp(join(tmpdir(), 'cinejoy-tv-chrome-'));
+const frameServer = createServer((request, response) => {
+  response.writeHead(200, {'Content-Type':'text/html; charset=utf-8'});
+  response.end(`<!doctype html><div id="player">
+    <video id="video"></video><button id="playBtn">Play</button>
+    <div id="subtitleLangList"><button data-sub="en">English</button>
+    <button data-sub="he">Hebrew A</button><button data-sub="he-2">Hebrew B</button></div>
+    <div id="settingsPanel"><button data-quality="auto">Auto</button><button data-quality="1">4K</button></div>
+    <div id="serverPanel"><button data-provider="a">Test</button></div>
+    <button id="introSkip" class="show" onclick="this.classList.remove('show')">Skip</button>
+    <button id="nextEpBtn" onclick="video.currentTime=90">Next</button>
+    </div><script>
+    const video = document.querySelector('video');
+    Object.defineProperties(video, {readyState:{value:4},duration:{value:100},currentTime:{value:12,writable:true},
+      videoHeight:{value:1080},videoWidth:{value:1920},paused:{value:false,writable:true}});
+    video.pause = () => video.paused = true;
+    video.play = () => video.paused = false;
+    for (const button of document.querySelectorAll('button[data-sub],button[data-quality]')) {
+      button.onclick = () => {
+        button.parentElement.querySelector('.active')?.classList.remove('active');
+        button.classList.add('active');
+      };
+    }
+    </script><script>(()=>{${frameCode}})()</script>`);
+});
+frameServer.listen(0, '127.0.0.1');
+await once(frameServer, 'listening');
+const frameOrigin = 'http://127.0.0.1:' + frameServer.address().port;
+const asset = name => readFile(join(project,'app','src','main','assets', name),'utf8');
+const frameCode = scripts.slice(0,2).join('\n') + '\n' + (await asset('seven-player.js')).replace('https://7movies.mn', base);
+const catalogCode = (await asset('seven-catalog.js')).replace('https://embed.vidrift.net', frameOrigin);
+const testDir = join(project, 'build', 'browser-tests');
+await mkdir(testDir, {recursive: true});
+const profile = await mkdtemp(join(testDir, 'chrome-'));
 const chrome = spawn(executable, [
   '--headless', '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
+  '--disable-background-networking', '--disable-component-update', '--incognito',
   '--autoplay-policy=no-user-gesture-required', '--user-data-dir=' + profile, 'about:blank',
 ], {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
 
@@ -68,8 +102,11 @@ const catalog = '<!doctype html><title>Cinejoy fixture</title>' +
   '<section><a id="title-a" href="/series/8">Show A</a><a id="title-b" href="/series/9">Show B</a></section>' +
   '<section><input id="query" placeholder="Search the catalog"></section>';
 
-const episode = '<!doctype html><title>Series Fixture - Cinejoy</title>' +
-  '<style>.player-root{position:relative}video{width:640px;height:360px}button{height:38px;min-width:40px}</style>' +
+const episode = '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Series Fixture - Cinejoy</title>' +
+  '<style>.player-root{position:relative}video{width:640px;height:360px}button{height:38px;min-width:40px}' +
+  '[data-moviefree-touch] video{width:100%}[data-moviefree-touch] #controls{position:relative}' +
+  '[data-moviefree-fullscreen] #controls{position:absolute;inset:auto 0 0;z-index:2}' +
+  '[data-moviefree-touch] #menus{position:absolute;top:0;z-index:3}</style>' +
   '<div class="player-root"><video></video><button aria-label="View details for Series Fixture">Series Fixture</button>' +
   '<div id="controls"><button id="cc" aria-label="Subtitles">CC</button><button id="settings" aria-label="Settings">Settings</button></div>' +
   '<a href="/watch/tv/9/1/3" id="next-link">Episode 3</a><div id="menus"></div></div>' +
@@ -78,6 +115,7 @@ const episode = '<!doctype html><title>Series Fixture - Cinejoy</title>' +
     const menus = document.getElementById('menus');
     const custom = !location.search.includes('tracks');
     const offers4k = location.search.includes('4k');
+    const compact = new URLSearchParams(location.search).has('compact');
     window.mock = {at: 34, playing: true, height: 720, track: '', level: 'Auto', next: 0, quietPaint: false, opened: 0, server: 'Light'};
     for (const [property, logic] of Object.entries({
       currentTime: {get: () => mock.at, set: value => { mock.at = value; video.dispatchEvent(new Event('seeked')); }},
@@ -145,10 +183,12 @@ const episode = '<!doctype html><title>Series Fixture - Cinejoy</title>' +
         }
       }, {'aria-selected': String(mock.track.endsWith('.srt'))});
     }
-    if (custom) document.getElementById('cc').onclick = captions;
+    if (custom && compact) document.getElementById('cc').remove();
+    else if (custom) document.getElementById('cc').onclick = captions;
     document.getElementById('settings').onclick = () => {
       if (menus.children.length) return close();
-      option(panel(), 'Quality ' + mock.level, () => {
+      const menu = panel();
+      option(menu, 'Quality ' + mock.level, () => {
         const list = panel();
         for (const level of ['Auto', ...(offers4k ? ['4K UHD'] : []), '1080p', '720p']) {
           option(list, level, () => {
@@ -161,6 +201,7 @@ const episode = '<!doctype html><title>Series Fixture - Cinejoy</title>' +
           }, {'aria-checked': String(mock.level === level)});
         }
       }, {'aria-label': 'Quality'});
+      if (compact) option(menu, 'Subtitles Off', captions);
     };
     option(document.getElementById('controls'), 'Servers', () => {
       if (menus.children.length) return close();
@@ -169,6 +210,8 @@ const episode = '<!doctype html><title>Series Fixture - Cinejoy</title>' +
         option(menu, name, () => { mock.server = name; close(); }, {'aria-checked': String(mock.server === name)});
       }
     }, {'aria-label': 'Servers'});
+    option(document.getElementById('controls'), 'Fullscreen', () => { mock.fullscreen = true; },
+      {'aria-label': 'Fullscreen', 'id': 'site-fullscreen'});
     document.getElementById('next-link').onclick = event => { event.preventDefault(); mock.next++; };
     if (location.search.includes('episode-menu')) {
       document.getElementById('next-link').remove();
@@ -278,7 +321,11 @@ try {
     };
   });
   await call('Page.enable');
-  await call('Page.addScriptToEvaluateOnNewDocument', {source: '(' + boot + ')(); (() => {\n' + scripts.join('\n') + '\n})();'});
+  await call('Page.addScriptToEvaluateOnNewDocument', {source: 'if(top===window){(' + boot + ')(); (() => {\n' +
+    'const movieFreeTouchPlayback = new URLSearchParams(location.search).has("mobile");\n' +
+    'if(location.pathname.startsWith("/tv/")){\n' + catalogCode + '\nreturn;}\n' +
+    scripts.join('\n').replace('location.hostname.replace(', '(location.pathname.startsWith("/movie/") ? "flystream.net" : ' +
+      'location.pathname.startsWith("/media/") ? "catflix.mov" : location.hostname).replace(') + '\n})();}'});
   const go = async path => {
     await call('Page.navigate', {url: base + path});
     await waitFor('window.tvEvents?.some(event => event.type === "ready" && event.page === ' +
@@ -475,14 +522,171 @@ try {
   assert.equal((await issue('caption', {mode: 'next'})).reason, 'noHebrew');
   assert.notEqual(await evaluate('document.querySelector("video").textTracks[0].mode'), 'showing');
   console.log('PASS: HTML5 Hebrew tracks, absent Hebrew, and movie controls');
+  for (const path of ['/movie/99?play=1&tracks', '/media/tmdb-tv-99/1234/5678?tracks']) {
+    await go(path);
+    await waitFor('tvEvents.some(event => event.type === "watch")');
+    assert.equal((await issue('caption', {mode:'auto'})).name, 'Hebrew A');
+    assert.equal((await issue('caption', {mode:'next'})).name, 'Hebrew B');
+    assert.equal((await issue('originalControls', {open:true})).ok, true);
+    await issue('originalControls', {open:false});
+    await issue('seek', {seconds:53});
+    assert.equal(await evaluate('mock.at'),53);
+    await issue('pause');
+    assert.equal(await evaluate('mock.playing'), false);
+  }
+  console.log('PASS: FlyStream and Catflix HTML5 playback, original controls and Hebrew track selection');
+
+  await call('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, deviceScaleFactor: 1, mobile: true});
+  await call('Emulation.setTouchEmulationEnabled', {enabled: true});
+  await go('/watch/movie/9?mobile');
+  await waitFor('document.querySelector("[data-moviefree-captions]")');
+  assert.equal(await evaluate('getComputedStyle(document.getElementById("controls")).opacity'), '1');
+  assert.equal((await watch()).touchGestureBounds.length, 2);
+  const fillsViewport = `(() => {
+    const root = document.querySelector('.player-root').getBoundingClientRect();
+    const video = document.querySelector('video').getBoundingClientRect();
+    return [root, video].every(box => box.x === 0 && box.y === 0 &&
+      box.width === innerWidth && box.height === innerHeight);
+  })()`;
+  assert.equal((await watch()).touchFullscreen, true);
+  assert.equal(await evaluate(fillsViewport), true);
+  assert.equal((await issue('caption', {mode: 'auto'})).index, 0);
+  const tap = async (selector, {hold = 0, cancel = false} = {}) => {
+    const point = await evaluate(`(() => {
+      const button = document.querySelector(${JSON.stringify(selector)});
+      const box = button.getBoundingClientRect();
+      return {x: box.x + box.width / 2, y: box.y + box.height / 2};
+    })()`);
+    await call('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [point]});
+    if (hold) await delay(hold);
+    await call('Input.dispatchTouchEvent', {type: cancel ? 'touchCancel' : 'touchEnd', touchPoints: []});
+  };
+  assert.equal(await evaluate('document.querySelector("[data-moviefree-captions]").hidden'), true);
+  await tap('#cc');
+  await waitFor('!document.querySelector("[data-moviefree-captions]").hidden');
+  assert.equal((await watch()).touchGestureBounds, null);
+  await tap('[data-moviefree-caption-step="next"]');
+  await waitFor('mock.track === "Subtitle C.srt"');
+  await waitFor('tvEvents.findLast(event => event.type === "captionSelected")?.key.includes("subtitle c")');
+  assert.equal(await evaluate('mock.playing'), true);
+  assert.equal((await issue('back')).handled, true);
+  assert.equal((await watch()).touchFullscreen, true);
+  assert.equal(await evaluate('document.querySelector("[data-moviefree-captions]").hidden'), true);
+  await evaluate('document.getElementById("settings").click()');
+  await waitFor('tvEvents.findLast(event => event.type === "watch")?.touchGestureBounds === null');
+  await evaluate('document.getElementById("settings").click()');
+  await waitFor('tvEvents.findLast(event => event.type === "watch")?.touchGestureBounds?.length === 2');
+  const displayTrigger = '[data-moviefree-display-trigger]';
+  const fit = 'getComputedStyle(document.querySelector("video")).objectFit';
+  const zoom = '+getComputedStyle(document.querySelector("video")).scale';
+  const rotate = '[data-moviefree-rotate]';
+  assert.equal(await evaluate(fit), 'contain');
+  const displayClosed = 'document.querySelector("[data-moviefree-display]").hidden';
+  await tap(displayTrigger);
+  await waitFor('!' + displayClosed);
+  assert.equal(await evaluate(fit), 'contain');
+  await tap(displayTrigger);
+  await waitFor(displayClosed);
+  for (const mode of ['fill', 'cover', 'contain']) {
+    await tap(displayTrigger, {hold: 650});
+    await waitFor(fit + ' === ' + JSON.stringify(mode));
+    assert.equal(await evaluate(displayClosed), true);
+  }
+  await tap(displayTrigger, {hold: 180, cancel: true});
+  await delay(550);
+  assert.equal(await evaluate(fit), 'contain');
+  assert.equal(await evaluate(displayClosed), true);
+  await tap(displayTrigger);
+  await tap('[data-moviefree-fit-option="cover"]');
+  await waitFor(fit + ' === "cover"');
+  await tap(displayTrigger);
+  await tap('[data-moviefree-fit-option="fill"]');
+  await waitFor(fit + ' === "fill"');
+  assert.equal(await evaluate(fillsViewport), true);
+  await tap(rotate);
+  await waitFor('tvEvents.some(event => event.type === "rotate")');
+  assert.equal(await evaluate('tvEvents.findLast(event => event.type === "rotate").player'), (await watch()).player);
+  await call('Emulation.setDeviceMetricsOverride', {width: 844, height: 390, deviceScaleFactor: 1, mobile: true});
+  await waitFor('document.querySelector("[data-moviefree-rotate]").ariaLabel === "סיבוב למסך אורך"');
+  assert.equal(await evaluate('mock.track'), 'Subtitle C.srt');
+  await waitFor(fillsViewport);
+  assert.equal(await evaluate(fit), 'fill');
+  const pinch = async (start, end) => {
+    const points = distance => [{x: 422 - distance, y: 195, id: 0}, {x: 422 + distance, y: 195, id: 1}];
+    await call('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: points(start)});
+    await call('Input.dispatchTouchEvent', {type: 'touchMove', touchPoints: points(end)});
+    await call('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+  };
+  await pinch(48, 96);
+  await waitFor(zoom + ' === 2');
+  assert.equal(await evaluate('document.querySelector("video").getBoundingClientRect().width === innerWidth * 2'), true);
+  assert.equal(await evaluate('getComputedStyle(document.querySelector("#controls")).scale'), 'none');
+  const position = (await watch()).position;
+  await tap(displayTrigger);
+  await pinch(48, 96);
+  assert.equal(await evaluate(zoom), 2);
+  await tap('[data-moviefree-zoom-reset]');
+  await waitFor(fillsViewport);
+  assert.equal(await evaluate(zoom), 1);
+  assert.equal((await watch()).position, position);
+  assert.equal((await watch()).paused, false);
+  await tap(rotate);
+  await waitFor('tvEvents.filter(event => event.type === "rotate").length === 2');
+  await call('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, deviceScaleFactor: 1, mobile: true});
+  await waitFor(fillsViewport);
+  await tap('#site-fullscreen');
+  await waitFor('tvEvents.findLast(event => event.type === "watch")?.touchFullscreen === false');
+  assert.equal(await evaluate('!!mock.fullscreen'), false);
+  await go('/watch/movie/9?mobile&compact');
+  await waitFor('document.querySelector("[data-moviefree-subtitle-trigger]")');
+  assert.equal(await evaluate(fit), 'fill');
+  assert.equal((await issue('caption', {mode: 'auto', preferred: 'site:subtitle c.srt:0'})).index, 1);
+  assert.equal(await evaluate('mock.track'), 'Subtitle C.srt');
+  console.log('PASS: short tap, long-press mode cycling, cancellation, zoom, and rotation requests');
+  await go('/tv/21/watch?season=1&episode=2');
+  await waitFor('tvEvents.some(x => x.type === "watch")');
+  assert.equal((await watch()).title, 'Demo');
+  assert.equal((await watch()).prompt, 'intro');
+  assert.equal((await issue('prompt')).ok, true);
+  assert.equal((await issue('caption', {mode:'auto'})).index, 0);
+  assert.equal((await issue('caption', {mode:'next'})).index, 1);
+  assert.equal((await issue('caption', {mode:'previous'})).index, 0);
+  assert.equal((await issue('caption', {mode:'auto', preferred:'site:7:Hebrew B:0'})).index, 1);
+  assert.deepEqual((await issue('qualities')).levels, ['Auto','2160p']);
+  await issue('quality', {level:'2160p'});
+  assert.equal((await issue('qualities')).selected, '2160p');
+  assert.deepEqual((await issue('servers')).servers, ['Test']);
+  await issue('pause');
+  await waitFor('tvEvents.findLast(x=>x.type==="watch").paused');
+  await issue('seek', {seconds:38});
+  await waitFor('tvEvents.findLast(x=>x.type==="watch").position===38');
+  await issue('resume', {seconds:43});
+  await waitFor('tvEvents.findLast(x=>x.type==="watch").position===43');
+  await issue('next');
+  await waitFor('tvEvents.findLast(x=>x.type==="watch").position===90');
+  await evaluate('window.postMessage({movieFree:1,kind:"watch",position:73,duration:100},location.origin)');
+  await delay(100);
+  assert.equal((await watch()).position,90);
+  console.log('PASS: isolated 7Movies frame, seek, resume, Hebrew files, 4K, servers, intro, next, origin checks');
 } finally {
+  const finished = chrome.exitCode === null && chrome.signalCode === null ? once(chrome, 'exit') : Promise.resolve();
   await cdp('Browser.close').catch(() => {});
+  await Promise.race([finished, delay(3500)]);
   if (chrome.exitCode === null && chrome.signalCode === null) {
     const exited = once(chrome, 'exit');
     chrome.kill();
     await exited;
   }
+  chrome.stdio[3].destroy();
+  chrome.stdio[4].destroy();
   server.closeAllConnections();
   server.close();
-  await rm(profile, {recursive: true, force: true, maxRetries: 8, retryDelay: 100});
+  frameServer.closeAllConnections();
+  frameServer.close();
+  try {
+    await rm(profile, {recursive: true, force: true, maxRetries: 1, retryDelay: 300});
+  } catch (error) {
+    if (process.platform !== 'win32' || error.code !== 'EPERM') throw error;
+    console.warn('Windows prevented complete cleanup of the temporary Chrome test profile:', profile);
+  }
 }
